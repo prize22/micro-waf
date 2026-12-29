@@ -1,0 +1,12 @@
+[
+  {"name":"home","method":"GET","path":"/","query":"","body":"","headers":{"User-Agent":"Mozilla/5.0"},"expect_blocked":false},
+  {"name":"api list","method":"GET","path":"/api/v1/users","query":"page=2&limit=25&sort=created_at","body":"","headers":{"Accept":"application/json"},"expect_blocked":false},
+  {"name":"search query","method":"GET","path":"/api/search","query":"q=hello+world&lang=en","body":"","headers":{"Accept":"application/json"},"expect_blocked":false},
+  {"name":"pagination cursor","method":"GET","path":"/api/events","query":"cursor=abc123&limit=50","body":"","headers":{},"expect_blocked":false},
+  {"name":"json webhook","method":"POST","path":"/webhooks/stripe","query":"","body":"{\"id\":\"evt_123\",\"type\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"amount\":2000}}}","headers":{"Content-Type":"application/json"},"expect_blocked":false},
+  {"name":"normal json body","method":"POST","path":"/api/users","query":"","body":"{\"name\":\"Alice\",\"email\":\"alice@example.com\",\"role\":\"user\"}","headers":{"Content-Type":"application/json"},"expect_blocked":false},
+  {"name":"unicode content","method":"POST","path":"/api/comments","query":"","body":"{\"text\":\"Hello world — café naïve résumé\"}","headers":{"Content-Type":"application/json"},"expect_blocked":false},
+  {"name":"benign path with dots in name","method":"GET","path":"/assets/app.v2.1.js","query":"","body":"","headers":{},"expect_blocked":false},
+  {"name":"health check","method":"GET","path":"/healthz","query":"","body":"","headers":{},"expect_blocked":false},
+  {"name":"encoded space in query legit","method":"GET","path":"/api/search","query":"q=New%20York%20City","body":"","headers":{},"expect_blocked":false}
+]

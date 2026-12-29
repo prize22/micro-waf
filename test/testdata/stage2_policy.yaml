@@ -1,0 +1,102 @@
+default_mode: enforce
+server:
+  http_listen: ":8080"
+normalizer:
+  max_decode_rounds: 3
+  max_json_depth: 20
+  max_json_values: 256
+  max_json_bytes: 65536
+policies:
+  - name: sqli-basic
+    rules:
+      - id: sqli-union-select
+        description: UNION SELECT injection in query
+        severity: high
+        target: query
+        pattern: '(?i)\bunion\b[\s/*]+select\b'
+        action: block
+        status_code: 403
+      - id: sqli-boolean-blind
+        description: boolean blind SQLi
+        severity: high
+        target: query
+        pattern: '(?i)\b(and|or)\b\s+\d+\s*=\s*\d+'
+        action: block
+        status_code: 403
+      - id: sqli-body-keyword
+        description: SQLi keywords in JSON body values
+        severity: high
+        all_of:
+          - target: body_json_values
+            regex: "(?i)(\\bunion\\b.*\\bselect\\b|\\bor\\b\\s+1\\s*=\\s*1|--|/\\*|\\bselect\\b.+\\bfrom\\b)"
+        action: block
+        status_code: 403
+
+  - name: traversal-basic
+    rules:
+      - id: traversal-dotdot
+        description: path traversal after normalization
+        severity: high
+        any_of:
+          - target: uri_normalized
+            regex: '(?i)(^|/)\.\.(/|$)|(/etc/passwd|/windows/system32)'
+          - target: uri_normalized
+            contains_any: ["../", "..\\"]
+        action: block
+        status_code: 403
+
+  - name: cmdi-basic
+    rules:
+      - id: cmdi-metachar
+        description: command injection metacharacters in args/body
+        severity: critical
+        any_of:
+          - target: query
+            regex: '(?:[;|`]|\$\(|&&|\|\|)'
+          - target: body_json_values
+            regex: '(?:[;|`]|\$\(|&&|\|\||\bnc\b\s+\S+\s+\d+)'
+        action: block
+        status_code: 403
+
+  - name: ssrf-basic
+    rules:
+      - id: ssrf-metadata-ip
+        description: SSRF to cloud metadata / loopback
+        severity: critical
+        any_of:
+          - target: body_json_values
+            regex: '(?i)(169\.254\.169\.254|metadata\.googleinternal|100\.100\.100\.200|127\.\d+\.\d+\.\d+|localhost|\[::1\]|\[::ffff:169\.254\.169\.254\])'
+          - target: query
+            regex: '(?i)(169\.254\.169\.254|metadata\.googleinternal|127\.\d+\.\d+\.\d+|localhost|\[::1\]|\[::ffff:127\.0\.0\.1\]|\[::ffff:169\.254\.169\.254\])'
+        action: block
+        status_code: 403
+
+  - name: xss-basic
+    rules:
+      - id: xss-script-tag
+        description: script tag in body
+        severity: medium
+        target: body_json_values
+        pattern: '(?i)<\s*script\b'
+        action: block
+        status_code: 403
+
+  - name: ip-block
+    rules:
+      - id: block-bad-ip
+        description: block known bad client CIDR
+        severity: medium
+        match:
+          target: client_ip
+          cidr: ["198.51.100.0/24", "::ffff:198.51.100.0/120"]
+        action: block
+        status_code: 403
+        exceptions:
+          paths: ["/healthz"]
+
+routes:
+  - host: app.example.com
+    path_prefix: /
+    policies: [sqli-basic, traversal-basic, cmdi-basic, ssrf-basic, xss-basic, ip-block]
+    upstreams:
+      - url: http://127.0.0.1:3000
