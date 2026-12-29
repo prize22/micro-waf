@@ -53,6 +53,28 @@ func Validate(cfg *Config) error {
 	return nil
 }
 
+func (v *validator) validateRateLimitKey(field, key string) {
+	if key == "" || key == "client_ip" {
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(key), "header:") {
+		name := strings.TrimSpace(key[len("header:"):])
+		if name == "" {
+			v.addf("%s: header:<name> requires a header name", field)
+			return
+		}
+		// reuse simple header token check
+		for _, c := range name {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				v.addf("%s: header name %q contains invalid character %q", field, name, string(c))
+				return
+			}
+		}
+		return
+	}
+	v.addf("%s: %q is not supported (want \"client_ip\" or \"header:<name>\")", field, key)
+}
+
 func (v *validator) validateNormalizer(n *NormalizerConfig) {
 	if n.MaxDecodeRounds < 0 || n.MaxDecodeRounds > MaxDecodeRoundsLimit {
 		v.addf("normalizer.max_decode_rounds: must be between 0 and %d (0 selects default %d)", MaxDecodeRoundsLimit, DefaultMaxDecodeRounds)
@@ -214,6 +236,7 @@ func (v *validator) validateRoutes(cfg *Config) {
 			if r.RateLimit.Burst < 0 {
 				v.addf("%s.rate_limit.burst: must be >= 0 (0 selects ceil(requests_per_second))", at)
 			}
+			v.validateRateLimitKey(at+".rate_limit.key", r.RateLimit.Key)
 		}
 
 		seenPolicyRef := map[string]bool{}

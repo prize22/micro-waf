@@ -18,6 +18,7 @@ package config
 
 import (
 	"github.com/prize22/micro-waf/internal/rules"
+	"time"
 )
 
 const (
@@ -143,14 +144,34 @@ type UpstreamTLS struct {
 	HandshakeTimeoutSeconds float64 `yaml:"handshake_timeout_seconds,omitempty"`
 }
 
-// RateLimit configures the token bucket applied to a route. Enforcement
-// ships in Stage 3; Stage 1 validates the shape.
+// TimeoutSecondsOrDefault returns the effective total timeout.
+func (u UpstreamTLS) TimeoutSecondsOrDefault() time.Duration {
+	if u.TimeoutSeconds > 0 {
+		return time.Duration(u.TimeoutSeconds * float64(time.Second))
+	}
+	return time.Duration(DefaultUpstreamTimeoutSeconds) * time.Second
+}
+
+// HandshakeTimeoutSecondsOrDefault returns the effective TLS handshake timeout.
+func (u UpstreamTLS) HandshakeTimeoutSecondsOrDefault() time.Duration {
+	if u.HandshakeTimeoutSeconds > 0 {
+		return time.Duration(u.HandshakeTimeoutSeconds * float64(time.Second))
+	}
+	return time.Duration(DefaultUpstreamHandshakeTimeoutSeconds) * time.Second
+}
+
+// RateLimit configures the token bucket applied to a route.
 type RateLimit struct {
 	// RequestsPerSecond is the refill rate; must be > 0.
 	RequestsPerSecond float64 `yaml:"requests_per_second"`
 
 	// Burst is the bucket capacity; 0 selects ceil(requests_per_second).
 	Burst int `yaml:"burst,omitempty"`
+
+	// Key selects the bucket key. Supported: "client_ip" (default) or
+	// "header:<name>" (uses the named header value, falling back to
+	// client_ip when missing/empty).
+	Key string `yaml:"key,omitempty"`
 }
 
 // Upstream is one origin server behind a route.
