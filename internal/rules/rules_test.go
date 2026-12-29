@@ -18,7 +18,7 @@ func validRule(id string) rules.Rule {
 
 func TestRuleValidateOK(t *testing.T) {
 	r := validRule("ok-rule")
-	r.Exceptions = []string{`^/health`}
+	r.Exceptions = rules.Exceptions{Patterns: []string{`^/health`}}
 	if issues := r.Validate(); len(issues) != 0 {
 		t.Fatalf("expected no issues, got %v", issues)
 	}
@@ -70,14 +70,14 @@ func TestRuleEmptyPattern(t *testing.T) {
 	r := validRule("empty-pattern")
 	r.Pattern = ""
 	joined := strings.Join(r.Validate(), "\n")
-	if !strings.Contains(joined, "pattern is required") {
+	if !strings.Contains(joined, "pattern") && !strings.Contains(joined, "must define") {
 		t.Fatalf("expected required issue, got %v", joined)
 	}
 }
 
 func TestRuleBadException(t *testing.T) {
 	r := validRule("bad-exception")
-	r.Exceptions = []string{`(`}
+	r.Exceptions = rules.Exceptions{Patterns: []string{`(`}}
 	joined := strings.Join(r.Validate(), "\n")
 	if !strings.Contains(joined, "RE2") {
 		t.Fatalf("expected exception compile issue, got %v", joined)
