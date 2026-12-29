@@ -1,0 +1,29 @@
+# --- Binaries ---------------------------------------------------------------
+/waf
+/bin/
+/dist/
+*.exe
+*.test
+coverage.out
+
+# --- Secrets & key material — never commit ----------------------------------
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+tls/
+certs/
+secrets/
+acme-cache/
+
+# --- Editor / OS noise -------------------------------------------------------
+.idea/
+.vscode/
+*~
+.DS_Store
+
+# --- Go workspace -------------------------------------------------------------
+/go.work
+/go.work.sum
