@@ -16,7 +16,7 @@ declarative, auditable rule set.
 |-------|-------|-------|
 | **1** | Repo bootstrap, config schema, strict YAML validator, multi-host router | done |
 | **2** | Iterative anti-evasion normalizer, rule engine, benign + encoded-attack regression corpora | done |
-| 3 | `httputil.ReverseProxy` middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | planned |
+| **3** | `httputil.ReverseProxy` middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | done |
 | 4 | TLS/ACME wiring, graceful shutdown, health/metrics, packaging (Dockerfile/systemd), release | planned |
 
 ## Quickstart
