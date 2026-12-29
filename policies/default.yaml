@@ -1,0 +1,130 @@
+# =============================================================================
+# Micro-WAF — default configuration sample (Stage 1)
+#
+# This file is loaded and validated by `go test ./...` and by
+# `waf -check`. It is deliberately runnable as-is: plaintext listener only,
+# no certificate material. The commented blocks show the three supported
+# edge topologies.
+#
+# Validation is strict: unknown fields, duplicate keys, unknown policies,
+# bad regexes, duplicate rule IDs / upstream URLs, and malformed hosts or
+# prefixes are all rejected at load time — a configuration that cannot be
+# fully validated never becomes active.
+# =============================================================================
+
+# Fleet-wide enforcement mode; routes may override with `mode:`.
+#   monitor — inspect and log, never block (safe rollout posture)
+#   enforce — apply blocking actions
+default_mode: enforce
+
+server:
+  # Plaintext listener. Required in every topology.
+  http_listen: ":8080"
+
+  # --- Topology 1: direct TLS on this box ----------------------------------
+  # https_listen: ":443"
+  # redirect_http_to_https: true
+  # tls_cert_file: /etc/waf/tls/fullchain.pem
+  # tls_key_file: /etc/waf/tls/privkey.pem
+  #
+  # --- Topology 1b: direct TLS via ACME (wired in Stage 4) ------------------
+  # https_listen: ":443"
+  # redirect_http_to_https: true
+  # acme:
+  #   enabled: true
+  #   email: ops@example.com
+  #   cache_dir: /var/lib/waf/acme
+  #
+  # --- Topology 2: behind Cloudflare / ALB / nginx / Caddy ------------------
+  # Leave https_listen unset and populate trusted_proxies below so only the
+  # CDN/LB's X-Forwarded-For (and CF-Connecting-IP) headers are trusted.
+
+# --- Topology 2: proxies whose forwarded headers this WAF will trust --------
+# Cloudflare's published ranges (https://www.cloudflare.com/ips/):
+# trusted_proxies:
+#   - 173.245.48.0/20
+#   - 10.0.0.0/8
+#   - 172.64.0.0/13
+# Private-LB example:
+# trusted_proxies:
+#   - 10.0.0.0/8
+# 0.0.0.0/0 and ::/0 are rejected: they would make every client trusted.
+
+# Upstream (origin) connection defaults. Both fields are optional; omitted
+# values select 30s total / 10s TLS handshake.
+upstream_tls:
+  timeout_seconds: 30
+  handshake_timeout_seconds: 10
+
+# ---------------------------------------------------------------------------
+# Policies: named rule bundles that routes reference by name.
+# Every pattern is RE2 (linear-time — ReDoS-safe) and compiled at load time.
+# Actions: allow | log | challenge | block. Exceptions veto a match when they
+# match the same target.
+# ---------------------------------------------------------------------------
+policies:
+  - name: sqli-basic
+    rules:
+      - id: sqli-union-select
+        description: UNION SELECT injection in the query string
+        target: query
+        pattern: '(?i)\bUNION\b[\s/*]{0,20}\bSELECT\b'
+        action: block
+        status_code: 403
+        exceptions:
+          - '(?i)^(search|q|filter)='
+      - id: sqli-boolean-blind
+        description: boolean-based blind SQLi probing (1=1 style)
+        target: query
+        pattern: '(?i)\b(and|or)\b\s+\d+\s*=\s*\d+'
+        action: block
+        status_code: 403
+      - id: sqli-error-probe
+        description: SQL error-token probes in the request body
+        target: body_text
+        pattern: '(?i)(sqlstate|sqlite3|mysql_|pg_query|ora-\d{5})'
+        action: log
+
+  - name: traversal-basic
+    rules:
+      - id: traversal-dotdot
+        description: relative traversal in the normalized URI
+        target: uri_normalized
+        pattern: '(?:\.\./|\.\.%2f|%2e%2e%2f|%252e%252e)'
+        action: block
+        status_code: 403
+
+  - name: noisy-probes
+    rules:
+      - id: probe-admin-paths
+        description: well-known admin / dotfile probes — log only
+        target: uri_normalized
+        pattern: '(?i)^/(?:wp-admin|wp-login|phpmyadmin|\.env|\.git\b|actuator\b)'
+        action: log
+
+# ---------------------------------------------------------------------------
+# Routes: deterministic match on normalized Host + longest path prefix.
+# Per-route overrides: mode, rate_limit, max_body_bytes, policies.
+# ---------------------------------------------------------------------------
+routes:
+  - host: app.example.com
+    path_prefix: /
+    policies: [sqli-basic, traversal-basic, noisy-probes]
+    max_body_bytes: 1048576
+    rate_limit:
+      requests_per_second: 100
+      burst: 200
+    upstreams:
+      - url: http://127.0.0.1:3000
+        weight: 1
+
+  - host: "*.example.com"
+    path_prefix: /api
+    mode: monitor
+    policies: [sqli-basic]
+    upstreams:
+      - url: https://origin-1.example.internal
+        weight: 3
+        tls_server_name: origin-1.internal
+      - url: http://10.0.0.5:8080
+        weight: 1

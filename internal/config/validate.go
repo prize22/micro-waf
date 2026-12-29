@@ -1,0 +1,368 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/prize22/micro-waf/internal/rules"
+)
+
+// ValidationError aggregates every configuration problem found in one
+// pass, so operators can fix the whole document at once instead of chasing
+// one error per reload.
+type ValidationError struct {
+	Issues []string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("invalid configuration (%d issue(s)):\n  - %s",
+		len(e.Issues), strings.Join(e.Issues, "\n  - "))
+}
+
+type validator struct {
+	issues []string
+}
+
+func (v *validator) addf(format string, args ...any) {
+	v.issues = append(v.issues, fmt.Sprintf(format, args...))
+}
+
+// Validate checks a decoded configuration and returns a *ValidationError
+// listing every issue, or nil when the configuration is fully valid.
+func Validate(cfg *Config) error {
+	v := &validator{}
+
+	v.validateModes(cfg)
+	v.validateServer(&cfg.Server)
+	v.validateTrustedProxies(cfg.TrustedProxies)
+	v.validateUpstreamTLS(&cfg.UpstreamTLS)
+
+	for _, iss := range rules.ValidateAll(cfg.Policies) {
+		v.addf("policies: %s", iss)
+	}
+
+	v.validateRoutes(cfg)
+
+	if len(v.issues) > 0 {
+		return &ValidationError{Issues: v.issues}
+	}
+	return nil
+}
+
+func (v *validator) validateModes(cfg *Config) {
+	switch cfg.DefaultMode {
+	case "", ModeMonitor, ModeEnforce:
+	default:
+		v.addf("default_mode: %q is not valid (want %q or %q)", cfg.DefaultMode, ModeMonitor, ModeEnforce)
+	}
+	for i := range cfg.Routes {
+		switch cfg.Routes[i].Mode {
+		case "", ModeMonitor, ModeEnforce:
+		default:
+			v.addf("routes[%d].mode: %q is not valid (want %q or %q)", i, cfg.Routes[i].Mode, ModeMonitor, ModeEnforce)
+		}
+	}
+}
+
+func (v *validator) validateServer(s *ServerConfig) {
+	if s.HTTPListen == "" {
+		v.addf("server.http_listen: required")
+	} else {
+		validateListenAddr(v, "server.http_listen", s.HTTPListen)
+	}
+	if s.HTTPSListen != "" {
+		validateListenAddr(v, "server.https_listen", s.HTTPSListen)
+	}
+
+	certSet := s.TLSCertFile != ""
+	keySet := s.TLSKeyFile != ""
+	if certSet && !keySet {
+		v.addf("server.tls_cert_file: set but server.tls_key_file is missing")
+	}
+	if keySet && !certSet {
+		v.addf("server.tls_key_file: set but server.tls_cert_file is missing")
+	}
+
+	acmeEnabled := s.ACME != nil && s.ACME.Enabled
+	if s.ACME != nil {
+		if acmeEnabled {
+			if certSet || keySet {
+				v.addf("server.acme: cannot combine ACME with manual server.tls_cert_file/server.tls_key_file")
+			}
+			if !strings.Contains(s.ACME.Email, "@") {
+				v.addf("server.acme.email: required and must look like an email address when ACME is enabled")
+			}
+		} else if s.ACME.Email != "" || s.ACME.CacheDir != "" {
+			v.addf("server.acme: email and cache_dir must be empty when enabled is false")
+		}
+	}
+
+	tlsConfigured := (certSet && keySet) || acmeEnabled
+	if s.HTTPSListen != "" && !tlsConfigured {
+		v.addf("server.https_listen: set but no certificate source is configured (manual tls_cert_file+tls_key_file, or acme.enabled)")
+	}
+	if s.RedirectHTTPToHTTPS && !(s.HTTPSListen != "" && tlsConfigured) {
+		v.addf("server.redirect_http_to_https: requires full HTTPS termination (server.https_listen plus tls_cert_file+tls_key_file or acme.enabled)")
+	}
+}
+
+func validateListenAddr(v *validator, field, addr string) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		v.addf("%s: %q is not a valid listen address (want host:port or :port)", field, addr)
+		return
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		v.addf("%s: port %q is not a valid port number", field, port)
+	}
+}
+
+func (v *validator) validateTrustedProxies(proxies []string) {
+	for i, p := range proxies {
+		if strings.TrimSpace(p) == "" {
+			v.addf("trusted_proxies[%d]: empty entry", i)
+			continue
+		}
+		_, ipnet, err := net.ParseCIDR(p)
+		if err != nil {
+			v.addf("trusted_proxies[%d]: %q is not a valid CIDR block", i, p)
+			continue
+		}
+		switch ipnet.String() {
+		case "0.0.0.0/0", "::/0":
+			v.addf("trusted_proxies[%d]: %s would make every client a trusted proxy (X-Forwarded-For spoofing); enumerate explicit ranges", i, ipnet)
+		}
+	}
+}
+
+func (v *validator) validateUpstreamTLS(u *UpstreamTLS) {
+	if u.TimeoutSeconds < 0 {
+		v.addf("upstream_tls.timeout_seconds: must be >= 0 (0 selects the %ds default)", DefaultUpstreamTimeoutSeconds)
+	}
+	if u.HandshakeTimeoutSeconds < 0 {
+		v.addf("upstream_tls.handshake_timeout_seconds: must be >= 0 (0 selects the %ds default)", DefaultUpstreamHandshakeTimeoutSeconds)
+	}
+	if u.TimeoutSeconds > 0 && u.HandshakeTimeoutSeconds > u.TimeoutSeconds {
+		v.addf("upstream_tls.handshake_timeout_seconds (%g) must not exceed timeout_seconds (%g)", u.HandshakeTimeoutSeconds, u.TimeoutSeconds)
+	}
+}
+
+func (v *validator) validateRoutes(cfg *Config) {
+	if len(cfg.Routes) == 0 {
+		v.addf("routes: at least one route is required")
+		return
+	}
+
+	policyNames := make(map[string]bool, len(cfg.Policies))
+	for _, p := range cfg.Policies {
+		policyNames[p.Name] = true
+	}
+
+	type routeKey struct{ host, prefix string }
+	seenRoutes := map[routeKey]int{}
+
+	for i := range cfg.Routes {
+		r := &cfg.Routes[i]
+		at := fmt.Sprintf("routes[%d]", i)
+
+		if r.Host == "" {
+			v.addf("%s.host: required", at)
+		} else {
+			v.validateHost(at+".host", r.Host)
+		}
+
+		if r.PathPrefix == "" {
+			v.addf("%s.path_prefix: required (use \"/\" to match all paths)", at)
+		} else {
+			v.validatePathPrefix(at+".path_prefix", r.PathPrefix)
+		}
+
+		key := routeKey{host: strings.ToLower(r.Host), prefix: normalizePrefix(r.PathPrefix)}
+		if j, ok := seenRoutes[key]; ok {
+			v.addf("%s: duplicate route for host %q path_prefix %q (already defined at routes[%d])", at, r.Host, r.PathPrefix, j)
+		}
+		seenRoutes[key] = i
+
+		if r.MaxBodyBytes < 0 {
+			v.addf("%s.max_body_bytes: must be >= 0 (0 selects the %d-byte default)", at, DefaultMaxBodyBytes)
+		}
+
+		if r.RateLimit != nil {
+			if r.RateLimit.RequestsPerSecond <= 0 {
+				v.addf("%s.rate_limit.requests_per_second: must be > 0", at)
+			}
+			if r.RateLimit.Burst < 0 {
+				v.addf("%s.rate_limit.burst: must be >= 0 (0 selects ceil(requests_per_second))", at)
+			}
+		}
+
+		seenPolicyRef := map[string]bool{}
+		for j, name := range r.Policies {
+			if !policyNames[name] {
+				v.addf("%s.policies[%d]: unknown policy %q (not defined in the top-level policies list)", at, j, name)
+			}
+			if seenPolicyRef[name] {
+				v.addf("%s.policies[%d]: duplicate policy reference %q", at, j, name)
+			}
+			seenPolicyRef[name] = true
+		}
+
+		if len(r.Upstreams) == 0 {
+			v.addf("%s.upstreams: at least one upstream is required", at)
+		}
+		seenURLs := map[string]bool{}
+		totalWeight := 0
+		for j := range r.Upstreams {
+			u := &r.Upstreams[j]
+			uat := fmt.Sprintf("%s.upstreams[%d]", at, j)
+			v.validateUpstream(uat, u)
+
+			key := upstreamKey(u.URL)
+			if seenURLs[key] {
+				v.addf("%s: duplicate upstream URL %q (already listed in this route; weights cannot disambiguate identical origins)", uat, u.URL)
+			}
+			seenURLs[key] = true
+
+			if u.Weight != nil && *u.Weight < 0 {
+				v.addf("%s.weight: must be >= 0 (0 drains the upstream; omit the field for weight 1)", uat)
+			}
+			totalWeight += u.ResolvedWeight()
+		}
+		if len(r.Upstreams) > 0 && totalWeight <= 0 {
+			v.addf("%s.upstreams: total weight must be > 0 (every upstream would be drained)", at)
+		}
+	}
+}
+
+func (v *validator) validateHost(field, raw string) {
+	if raw != strings.ToLower(raw) {
+		v.addf("%s: %q must be lowercase (request-time Host matching is case-insensitive, but configuration is normalized explicitly)", field, raw)
+		return
+	}
+	if raw == "*" || (strings.HasPrefix(raw, "*") && !strings.HasPrefix(raw, "*.")) {
+		v.addf("%s: %q is not a valid wildcard (only the \"*.example.com\" form is supported)", field, raw)
+		return
+	}
+	if strings.ContainsAny(raw, " \t:/\\?#@[]") || strings.ContainsRune(raw, '%') {
+		v.addf("%s: %q must be a bare hostname or *.wildcard (no scheme, port, path, userinfo, or whitespace)", field, raw)
+		return
+	}
+
+	name := raw
+	if strings.HasPrefix(name, "*.") {
+		name = strings.TrimPrefix(name, "*.")
+		if name == "" {
+			v.addf("%s: %q needs a domain after the \"*.\" wildcard prefix", field, raw)
+			return
+		}
+	}
+	if strings.HasSuffix(name, ".") {
+		v.addf("%s: %q must not carry a trailing dot (the FQDN root dot is a request-time normalization concern)", field, raw)
+		return
+	}
+	if len(name) > 253 {
+		v.addf("%s: %q exceeds the 253-character hostname limit", field, raw)
+		return
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) < 1 || len(label) > 63 {
+			v.addf("%s: %q has a label of invalid length", field, raw)
+			return
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			v.addf("%s: %q has a label that starts or ends with a hyphen", field, raw)
+			return
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				v.addf("%s: %q contains characters outside [a-z0-9-] in label %q", field, raw, label)
+				return
+			}
+		}
+	}
+}
+
+func (v *validator) validatePathPrefix(field, p string) {
+	if !strings.HasPrefix(p, "/") {
+		v.addf("%s: %q must start with \"/\" (use \"/\" for a catch-all prefix)", field, p)
+		return
+	}
+	if strings.ContainsAny(p, " \t?#\\") || strings.ContainsRune(p, '%') ||
+		strings.Contains(p, "//") || strings.Contains(p, "..") {
+		v.addf("%s: %q contains whitespace, query/fragment markers, percent-encoding, \"//\", or \"..\", which are not allowed in a route prefix", field, p)
+		return
+	}
+	if strings.ContainsFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		v.addf("%s: %q contains control characters", field, p)
+		return
+	}
+	if p != "/" && strings.HasSuffix(p, "/") {
+		v.addf("%s: %q must not end with \"/\" (write \"/api\", not \"/api/\")", field, p)
+	}
+}
+
+func (v *validator) validateUpstream(field string, u *Upstream) {
+	if u.URL == "" {
+		v.addf("%s.url: required", field)
+		return
+	}
+	parsed, err := url.Parse(u.URL)
+	if err != nil {
+		v.addf("%s.url: %q is not a valid URL", field, u.URL)
+		return
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		v.addf("%s.url: scheme must be http or https (got %q)", field, parsed.Scheme)
+		return
+	}
+	if parsed.User != nil {
+		v.addf("%s.url: must not embed credentials (userinfo) — secrets in configuration leak into logs and process listings", field)
+		return
+	}
+	if parsed.Host == "" {
+		v.addf("%s.url: %q is missing a host", field, u.URL)
+		return
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		v.addf("%s.url: must not carry a query string or fragment (request paths belong to the route, not the origin)", field)
+		return
+	}
+
+	if parsed.Scheme == "http" {
+		if u.TLSServerName != "" {
+			v.addf("%s.tls_server_name: has no effect on an http:// upstream", field)
+		}
+		if u.TLSInsecureSkipVerify {
+			v.addf("%s.tls_insecure_skip_verify: has no effect on an http:// upstream", field)
+		}
+	}
+	if u.TLSServerName != "" && strings.ContainsAny(u.TLSServerName, " \t/\\") {
+		v.addf("%s.tls_server_name: %q is not a bare hostname", field, u.TLSServerName)
+	}
+}
+
+// normalizePrefix strips a trailing slash (except for the root prefix).
+func normalizePrefix(p string) string {
+	if p != "/" {
+		p = strings.TrimRight(p, "/")
+	}
+	if p == "" {
+		p = "/"
+	}
+	return p
+}
+
+// upstreamKey normalizes an origin URL for duplicate detection: lowercase
+// scheme+host, trailing path slash removed.
+func upstreamKey(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	path := strings.TrimSuffix(parsed.Path, "/")
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + path
+}
