@@ -39,6 +39,7 @@ func Validate(cfg *Config) error {
 	v.validateServer(&cfg.Server)
 	v.validateTrustedProxies(cfg.TrustedProxies)
 	v.validateUpstreamTLS(&cfg.UpstreamTLS)
+	v.validateNormalizer(&cfg.Normalizer)
 
 	for _, iss := range rules.ValidateAll(cfg.Policies) {
 		v.addf("policies: %s", iss)
@@ -50,6 +51,21 @@ func Validate(cfg *Config) error {
 		return &ValidationError{Issues: v.issues}
 	}
 	return nil
+}
+
+func (v *validator) validateNormalizer(n *NormalizerConfig) {
+	if n.MaxDecodeRounds < 0 || n.MaxDecodeRounds > MaxDecodeRoundsLimit {
+		v.addf("normalizer.max_decode_rounds: must be between 0 and %d (0 selects default %d)", MaxDecodeRoundsLimit, DefaultMaxDecodeRounds)
+	}
+	if n.MaxJSONDepth < 0 || n.MaxJSONDepth > MaxJSONDepthLimit {
+		v.addf("normalizer.max_json_depth: must be between 0 and %d (0 selects default %d)", MaxJSONDepthLimit, DefaultMaxJSONDepth)
+	}
+	if n.MaxJSONValues < 0 || n.MaxJSONValues > MaxJSONValuesLimit {
+		v.addf("normalizer.max_json_values: must be between 0 and %d (0 selects default %d)", MaxJSONValuesLimit, DefaultMaxJSONValues)
+	}
+	if n.MaxJSONBytes < 0 || n.MaxJSONBytes > MaxJSONBytesLimit {
+		v.addf("normalizer.max_json_bytes: must be between 0 and %d (0 selects default %d)", MaxJSONBytesLimit, DefaultMaxJSONBytes)
+	}
 }
 
 func (v *validator) validateModes(cfg *Config) {

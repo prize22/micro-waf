@@ -33,6 +33,23 @@ const (
 	// timeout selected when upstream_tls.handshake_timeout_seconds is
 	// omitted.
 	DefaultUpstreamHandshakeTimeoutSeconds = 10
+
+	// DefaultMaxDecodeRounds bounds iterative percent-decoding.
+	DefaultMaxDecodeRounds = 3
+	// MaxDecodeRoundsLimit is the hard upper bound for max_decode_rounds.
+	MaxDecodeRoundsLimit = 16
+	// DefaultMaxJSONDepth bounds JSON nesting during value extraction.
+	DefaultMaxJSONDepth = 20
+	// MaxJSONDepthLimit is the hard upper bound for max_json_depth.
+	MaxJSONDepthLimit = 256
+	// DefaultMaxJSONValues bounds extracted JSON scalar values.
+	DefaultMaxJSONValues = 256
+	// MaxJSONValuesLimit is the hard upper bound for max_json_values.
+	MaxJSONValuesLimit = 10000
+	// DefaultMaxJSONBytes bounds total bytes of extracted JSON values.
+	DefaultMaxJSONBytes = 64 * 1024
+	// MaxJSONBytesLimit is the hard upper bound for max_json_bytes.
+	MaxJSONBytesLimit = 4 * 1024 * 1024
 )
 
 // Enforcement modes.
@@ -63,9 +80,25 @@ type Config struct {
 	// (topology 1); populated when running behind a CDN/LB (topology 2).
 	TrustedProxies []string `yaml:"trusted_proxies,omitempty"`
 
+	// Normalizer bounds anti-evasion decoding and JSON extraction.
+	// Zero values select safe defaults.
+	Normalizer NormalizerConfig `yaml:"normalizer,omitempty"`
+
 	Policies []rules.Policy `yaml:"policies,omitempty"`
 
 	Routes []Route `yaml:"routes"`
+}
+
+// NormalizerConfig bounds request normalization and extraction.
+type NormalizerConfig struct {
+	// MaxDecodeRounds bounds iterative percent-decoding (default 3, max 16).
+	MaxDecodeRounds int `yaml:"max_decode_rounds,omitempty"`
+	// MaxJSONDepth bounds JSON nesting (default 20, max 256).
+	MaxJSONDepth int `yaml:"max_json_depth,omitempty"`
+	// MaxJSONValues bounds extracted JSON scalar values (default 256).
+	MaxJSONValues int `yaml:"max_json_values,omitempty"`
+	// MaxJSONBytes bounds total bytes of extracted JSON values (default 65536).
+	MaxJSONBytes int `yaml:"max_json_bytes,omitempty"`
 }
 
 // ServerConfig describes the edge listener topology.
