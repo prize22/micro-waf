@@ -1,0 +1,27 @@
+[Unit]
+Description=Micro-WAF reverse-proxy (Go)
+Documentation=https://github.com/prize22/micro-waf
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=micro-waf
+Group=micro-waf
+# Adjust paths for your deployment. Config must be readable; log dir writable.
+ExecStart=/usr/local/bin/waf -serve -config /etc/micro-waf/config.yaml -log-file /var/log/micro-waf/waf.log
+# SIGHUP reloads config atomically (validate-then-swap) and reopens the log file (logrotate).
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/micro-waf /var/lib/micro-waf
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
