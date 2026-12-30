@@ -35,9 +35,10 @@ The default policy intentionally has **no broad param-name exceptions** (no `q=`
 
 ## Out of scope / limitations (be explicit)
 
-- **Not full CRS/WAF parity.** This is a small, auditable baseline rule engine (RE2 predicates), not a ModSecurity/OWASP CRS replacement.
-- **No full protocol/parser coverage.** It inspects normalized request metadata, query strings, bounded bodies, and extracted JSON scalar values; it does not deeply parse every content type (multipart, XML, GraphQL AST, binary formats, etc.).
+- **Not full CRS/WAF parity.** This is a small, auditable baseline rule engine (RE2 predicates), not a ModSecurity/OWASP CRS replacement. Coraza+CRS engine selection exists in config validation but **is explicitly rejected at load in this build** because no offline pinned/embedded CRS bundle is vendored here; native engine is the active engine.
+- **No full protocol/parser coverage.** It inspects normalized request metadata, query strings, bounded bodies, extracted JSON scalar values, and bounded `multipart/form-data` text fields/filenames (part/field/total caps). It does not deeply parse every content type (XML, GraphQL AST, binary formats, etc.).
 - **No streaming-body / chunk-by-chunk inspection.** Bodies are read up to `max_body_bytes` for inspection, then forwarded.
+- **Compressed bodies:** bounded `gzip`/`deflate` are decompressed for inspection (output capped). Invalid encodings return `400`; unsupported encodings (e.g. `br`) return `415`; oversized decoded bodies return `413`. `fail_mode` controls decode/parse inspection faults.
 - **No automatic HTTPS/DNS-01 ACME.** ACME is **HTTP-01 only** (port 80 challenge). Use manual certs or an edge-terminated TLS topology for DNS-01/wildcard/complex cases.
 - **Rule quality is your responsibility.** Start in `monitor`, review logs, then enforce. Regex rules can miss novel payloads and can also create false positives if written too broadly.
 
@@ -47,6 +48,15 @@ The default policy intentionally has **no broad param-name exceptions** (no `q=`
 - **`enforce`**: apply blocking/challenge actions (e.g. `403`/`429`). Use after validating false-positive rate on real traffic.
 
 Invalid configs are rejected and never swapped in (reload/serve fails closed on bad config).
+
+## Hardening controls (current)
+
+- **`fail_mode`**: `closed` (default, fail safe) or `open` (fail open for inspection decode/parse faults; use only with explicit risk acceptance).
+- **`max_inflight`**: global in-flight request semaphore (0 disables). Rejects with `503` when saturated.
+- **`max_body_bytes_global`**: coarse global concurrent body-memory budget (0 disables). Rejects with `503` when budget is exhausted.
+- **`disabled_rule_ids`**: exact-ID kill switch for native rules/virtual patches (no rule-file edit required).
+- **WebSocket upgrades** (`Upgrade: websocket` + `Connection: upgrade`): pass-through after route match, trusted-proxy client IP extraction, and rate-limit checks; body buffering/inspection is skipped for the upgrade request.
+- **Forwarding hygiene**: spoofed `X-Forwarded-For`/`CF-Connecting-IP`/`True-Client-IP`/`X-Real-IP` stripped; derived client IP set per `trusted_proxies`; no duplicate WAF hop.
 
 ## License
 
@@ -59,7 +69,7 @@ For each incoming request, micro-waf processes it in this order:
 1. **Trusted-proxy client IP check** — If the immediate peer is in `trusted_proxies`, the WAF safely reads `X-Forwarded-For` / `CF-Connecting-IP` (right-to-left, stripping trusted hops) to get the real client IP. If the peer is *not* trusted, forwarded headers are ignored (anti-spoofing).
 2. **Route match** — The request is matched by normalized `Host` (case-folded, port-stripped) + longest boundary-aware `path_prefix`. Exact host beats `*.wildcard` (a wildcard does not match the apex).
 3. **Per-route rate limit** — Token-bucket limit is applied (keyed by client IP by default, or a configured header with client-IP fallback). Over-limit requests get `429`.
-4. **Body bound / inspection input** — Request bodies are read (bounded by the route’s `max_body_bytes`, default 10 MiB) for `POST`/`PUT`/`PATCH` and also for bounded non-standard/`GET` bodies when present. Oversized bodies are rejected (`413`); allowed bodies are preserved for upstream forwarding.
+4. **Body bound / inspection input** — Request bodies are read (bounded by the route’s `max_body_bytes`, default 10 MiB) for `POST`/`PUT`/`PATCH` and also for bounded non-standard/`GET` bodies when present. Oversized bodies are rejected (`413`); allowed bodies are preserved for upstream forwarding. Bounded `gzip`/`deflate` bodies are decompressed for inspection (invalid `400`, unsupported encoding `415`, oversize `413`). Bounded `multipart/form-data` fields/filenames are extracted for inspection (malformed `400`, oversize `413`). WebSocket upgrades bypass body buffering/inspection after route+IP+rate-limit checks.
 5. **Anti-evasion normalizer** — The WAF builds *normalized* views for inspection (without mutating original request metadata): iterative percent-decode (bounded, flags loops/over-encoding), query decoding treats `+` as space (form semantics) while path decoding does not, malformed `%` escapes are isolated/flagged without aborting decoding of the rest of the query, path canonicalization (`\`, `//`, dot-segment/`..` lexical resolution), control/NUL/invalid-UTF8 flags, and bounded JSON scalar extraction (depth/value/byte caps). Traversal signals remain inspectable via raw/decoded path targets as well as the canonical normalized path.
 6. **Rule engine** — Compiled RE2/predicate rules evaluate targets (`uri_raw`, `uri_decoded`, `uri_normalized`, `query`, `body_text`, `body_json_values`, headers, method, host, client_ip). Actions: `allow`, `log`, `challenge`, `block` (with structured path/header exceptions). The shipped default policy avoids broad param-name exceptions (for example a global `q=` bypass) because a benign parameter must not disable detection for other parameters or the whole request.
 7. **Monitor / enforce decision** — In `monitor` mode, matches are logged as “would block/challenge” but the request is forwarded. In `enforce` mode, blocking actions are enforced. Invalid/unsafe config never goes live (validation happens before swap).
