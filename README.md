@@ -6,8 +6,7 @@ In plain English: it sits between the internet (or your CDN/load balancer) and y
 
 It is built for real-world deployment shapes: a `.com` behind Cloudflare/Nginx/ALB, a VPS with direct TLS, an internal API sidecar, or a container. It ships as a single Go binary (Docker optional).
 
-> **Scope.** This repository is **Repo #1** of a three-tool defensive suite: the inline reverse-proxy / micro-WAF only. The SSRF egress sidecar and the runtime process guard are separate projects and are intentionally not included here.
-
+> **Scope.** This repository is **Repo #1** of a three-tool defensive suite: the inline reverse-proxy / micro-WAF only. 
 ## Status & release
 
 | Stage | Scope | State |
