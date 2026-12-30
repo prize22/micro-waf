@@ -1,60 +1,142 @@
 # micro-waf
 
-An inline reverse-proxy web application firewall (micro-WAF) in Go — a single static binary that sits in front of any `.com` web app, REST/GraphQL API, VPS service, or containerized workload and enforces a small, declarative, auditable rule set.
+**micro-waf** is a small, inline **reverse-proxy Web Application Firewall** written in Go. You put it in front of a web app or API, and it inspects every request before that request reaches your backend.
 
-> **Scope.** This repository is Repo #1 of a three-tool defensive suite: the inline reverse-proxy / micro-WAF **only**. The SSRF egress sidecar and the runtime process guard live in separate repositories and are deliberately not part of this codebase.
+In plain English: it sits between the internet (or your CDN/load balancer) and your real service. It cleans up tricky/obfuscated request data (so attackers can’t hide payloads with encoding tricks), checks requests against simple YAML rules you control, rate-limits abusive traffic, and writes redacted JSON audit logs. If a request looks bad, it can block it in `enforce` mode—or just log what *would* have been blocked in `monitor` mode while you tune rules safely.
 
-## Status
+It is built for real-world deployment shapes: a `.com` behind Cloudflare/Nginx/ALB, a VPS with direct TLS, an internal API sidecar, or a container. It ships as a single Go binary (Docker optional).
+
+> **Scope.** This repository is **Repo #1** of a three-tool defensive suite: the inline reverse-proxy / micro-WAF only. The SSRF egress sidecar and the runtime process guard are separate projects and are intentionally not included here.
+
+## Status & release
 
 | Stage | Scope | State |
-|-------|-------|-------|
+|---|---|---|
 | **1** | Repo bootstrap, config schema, strict YAML validator, multi-host router | done |
 | **2** | Iterative anti-evasion normalizer, rule engine, benign + encoded-attack regression corpora | done |
-| **3** | `httputil.ReverseProxy` middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | done |
+| **3** | Reverse-proxy middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | done |
 | **4** | TLS/ACME wiring, graceful shutdown, health/metrics, packaging (Dockerfile/systemd), release prep | done |
 
-Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
+Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md)
 
-## Quickstart
+## How it works (request pipeline)
+
+For each incoming request, micro-waf processes it in this order:
+
+1. **Trusted-proxy client IP check** — If the immediate peer is in `trusted_proxies`, the WAF safely reads `X-Forwarded-For` / `CF-Connecting-IP` (right-to-left, stripping trusted hops) to get the real client IP. If the peer is *not* trusted, forwarded headers are ignored (anti-spoofing).
+2. **Route match** — The request is matched by normalized `Host` (case-folded, port-stripped) + longest boundary-aware `path_prefix`. Exact host beats `*.wildcard` (a wildcard does not match the apex).
+3. **Per-route rate limit** — Token-bucket limit is applied (keyed by client IP by default, or a configured header with client-IP fallback). Over-limit requests get `429`.
+4. **Body bound** — The request body is read up to the route’s `max_body_bytes` (default 10 MiB). Oversized bodies are rejected (`413`); allowed bodies are preserved for upstream forwarding.
+5. **Anti-evasion normalizer** — The WAF builds *normalized* views for inspection (without mutating original request metadata): iterative percent-decode (bounded, flags loops/over-encoding), path canonicalization (`\`, `//`, dot-segment/`..` lexical resolution), control/NUL/invalid-UTF8 flags, and bounded JSON scalar extraction (depth/value/byte caps).
+6. **Rule engine** — Compiled RE2/predicate rules evaluate normalized targets (`uri_normalized`, `query`, `body_text`, `body_json_values`, headers, method, host, client_ip). Actions: `allow`, `log`, `challenge`, `block` (with structured path/header exceptions).
+7. **Monitor / enforce decision** — In `monitor` mode, matches are logged as “would block/challenge” but the request is forwarded. In `enforce` mode, blocking actions are enforced. Invalid/unsafe config never goes live (validation happens before swap).
+8. **Weighted upstream proxy** — Allowed requests are forwarded via `httputil.ReverseProxy` to weighted upstreams (weight `0` drains an upstream), with hop-by-hop header cleanup and redacted JSON audit logging (`request_id`, route, rule, action, status, latency, normalization flags).
+
+## Step-by-step guide
+
+### 1) Build / install
+
+**Prerequisite:** Go **1.26.0** (matches `go.mod`).
 
 ```sh
-# validate config
-go run ./cmd/waf -config policies/default.yaml
-
-# run the HTTP data plane (Stage 4: TLS/redirect/admin supported via config)
-go run ./cmd/waf -serve -config policies/default.yaml
+# clone
+git clone https://github.com/prize22/micro-waf.git
+cd micro-waf
 
 # build a static binary
 go build -trimpath -ldflags="-s -w" -o waf ./cmd/waf
-./waf -serve -config /etc/micro-waf/config.yaml -log-file /var/log/micro-waf/waf.log -admin-listen 127.0.0.1:9090
+
+# (optional) quick help/check
+./waf -h
+./waf -config policies/default.yaml
 ```
 
-## Deployment topologies
+**Optional Docker (no Docker Compose required):**
 
-### 1) `.com` / VPS behind CDN or L7 LB (Cloudflare / ALB / Nginx / Caddy)
-Terminate public TLS at the edge. Run micro-waf on an internal listener and **only** trust forwarded headers from the edge CIDRs.
+```sh
+docker build -t micro-waf:local .
+docker run --rm -p 8080:8080 \
+  -v $(pwd)/policies/default.yaml:/etc/micro-waf/config.yaml:ro \
+  micro-waf:local -serve -config /etc/micro-waf/config.yaml
+```
+
+The image is multi-stage and runs as a non-root distroless user.
+
+### 2) Write and validate config & rules
+
+Start from [`policies/default.yaml`](policies/default.yaml) (annotated, runnable sample). It shows routes, policies, rule targets/actions, rate limits, and TLS/trusted-proxy examples.
+
+Validate before running (the process exits non-zero on invalid config):
+
+```sh
+./waf -config /path/to/config.yaml
+```
+
+What validation catches (fail-closed): unknown YAML fields, duplicate keys, bad regexes (RE2), invalid CIDRs/hosts/prefixes, duplicate route keys/rule IDs/upstream URLs, invalid TLS/rate-limit settings, and unknown policy references.
+
+**Minimal route example:**
+
+```yaml
+default_mode: monitor
+server:
+  http_listen: ":8080"
+  admin_listen: "127.0.0.1:9090"   # keep admin internal
+
+routes:
+  - host: app.example.com
+    path_prefix: /
+    mode: monitor
+    max_body_bytes: 1048576
+    rate_limit:
+      requests_per_second: 100
+      burst: 200
+      key: client_ip              # or header:X-Api-Key (falls back to client IP)
+    policies: [sqli-basic, traversal-basic]
+    upstreams:
+      - url: http://127.0.0.1:3000
+        weight: 1
+```
+
+### 3) Run in `monitor` mode first, then flip to `enforce`
+
+1. Set `default_mode: monitor` (or per-route `mode: monitor`).
+2. Start the WAF and send real traffic through it.
+3. Review JSON logs for `monitor_block` / `monitor_challenge` decisions and tune rules/exceptions.
+4. Flip to `enforce` per-route first, then globally:
+
+```yaml
+default_mode: enforce
+```
+
+Reload safely (see step 5) — invalid configs are rejected and the last good runtime stays active.
+
+### 4) Choose a deployment topology
+
+#### A. Behind Cloudflare / Nginx / Caddy / ALB (TLS terminated at the edge)
+Run micro-waf on an internal listener. **Only** trust forwarded headers from your real edge/CDN CIDRs.
 
 ```yaml
 server:
   http_listen: ":8080"
   tls:
-    mode: disabled        # TLS terminated upstream
-  admin_listen: "127.0.0.1:9090"   # keep metrics internal
+    mode: disabled                 # TLS is terminated upstream
+  admin_listen: "127.0.0.1:9090"
+
 trusted_proxies:
-  - 173.245.48.0/20        # example Cloudflare range (use the real published ranges)
+  - 173.245.48.0/20                # EXAMPLE — replace with your CDN/LB real CIDRs
   - 103.21.244.0/22
 ```
 
-**Security note:** `X-Forwarded-For` / `CF-Connecting-IP` are trusted **only** when the immediate peer is inside `trusted_proxies`. If `trusted_proxies` is empty (or the peer is not trusted), forwarded headers are ignored and the peer IP is used. `0.0.0.0/0` and `::/0` are rejected by config validation.
+> **Anti-spoofing warning:** `X-Forwarded-For` / `CF-Connecting-IP` are trusted **only** when the immediate peer is inside `trusted_proxies`. If `trusted_proxies` is empty or the peer is not trusted, forwarded headers are ignored and the peer IP is used. `0.0.0.0/0` and `::/0` are rejected. Never widen this to “the whole internet”.
 
-### 2) Direct TLS on a VPS (`:443`)
+#### B. Direct TLS on a VPS (`:443`)
 Manual PEM:
 
 ```yaml
 server:
   http_listen: ":80"
   https_listen: ":443"
-  redirect_http_to_https: true
+  redirect_http_to_https: true     # 308 redirect on :80
   admin_listen: "127.0.0.1:9090"
   tls:
     mode: manual
@@ -62,7 +144,7 @@ server:
     key_file:  /etc/micro-waf/tls/privkey.pem
 ```
 
-ACME/autocert (scoped to configured non-wildcard route hosts; HTTP-01 challenge served on `http_listen`):
+ACME/autocert (non-wildcard route hosts only; HTTP-01 challenge served on `http_listen`):
 
 ```yaml
 server:
@@ -77,11 +159,9 @@ server:
       cache_dir: /var/lib/micro-waf/acme
 ```
 
-Missing/unreadable manual cert/key files fail loudly at startup (and reload validation/build where applicable).
+Manual cert/key load/parse errors fail loudly at startup and are re-validated on reload.
 
-### 3) API sidecar / internal service
-Run on loopback or an internal port in front of an app process; no public TLS required.
-
+#### C. API sidecar / internal service
 ```yaml
 server:
   http_listen: "127.0.0.1:8080"
@@ -89,56 +169,84 @@ server:
     mode: disabled
 ```
 
-### 4) Optional Docker (no Compose required)
+#### D. Optional systemd
+See [`deploy/micro-waf.service`](deploy/micro-waf.service). It runs as a non-root user, enables `SIGHUP` reload, and binds capability for low ports if needed.
+
 ```sh
-docker build -t micro-waf:local .
-docker run --rm -p 8080:8080 \
-  -v $(pwd)/policies/default.yaml:/etc/micro-waf/config.yaml:ro \
-  micro-waf:local -serve -config /etc/micro-waf/config.yaml
+sudo cp ./waf /usr/local/bin/waf
+sudo mkdir -p /etc/micro-waf /var/log/micro-waf /var/lib/micro-waf
+sudo cp policies/default.yaml /etc/micro-waf/config.yaml
+sudo cp deploy/micro-waf.service /etc/systemd/system/micro-waf.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now micro-waf
 ```
-The image runs as non-root (`distroless` nonroot user). Mount certs/config as needed.
 
-### systemd
-See [`deploy/micro-waf.service`](deploy/micro-waf.service). `SIGHUP` reloads config (validate-then-swap; old runtime kept on failure) and reopens the log file for `logrotate`.
+### 5) Hot-reload, log rotation, and admin endpoints
 
-## Config reference (high level)
+**Start serving:**
 
-See [`policies/default.yaml`](policies/default.yaml) for a working annotated example.
+```sh
+./waf -serve -config /etc/micro-waf/config.yaml \
+  -log-file /var/log/micro-waf/waf.log \
+  -admin-listen 127.0.0.1:9090
+```
 
-- `default_mode`: `enforce` | `monitor` (route can override).
-- `server`: `http_listen`, optional `https_listen`, `redirect_http_to_https`, `admin_listen`, `tls.mode` (`disabled|manual|acme`), manual cert/key or ACME.
-- `trusted_proxies`: CIDRs of real edge proxies (never `0.0.0.0/0` / `::/0`).
-- `normalizer`: `max_decode_rounds`, JSON extraction bounds.
-- `upstream_tls`: timeout / handshake timeout defaults.
-- `policies[].rules[]`: declarative rules.
-- `routes[]`: host + path_prefix routing and per-route overrides.
+**Hot reload (atomic validate-then-swap):**
 
-### Rule model
-Targets: `uri_normalized`, `query`, `body_text`, `body_json_values`, `header` (named), `method`, `host`, `client_ip`.
-Operators: RE2 `pattern/regex`, `contains_any`, `cidr` (IP/CIDR; IPv4-mapped IPv6 normalized). Composition: legacy single predicate, `match`, `all_of`, `any_of`.
-Actions: `allow` (terminal), `log` (continues evaluation), `block`, `challenge` (terminal; `status_code` 400–599, default 403).
-Exceptions: legacy regex list, or structured `paths` / `required_headers` (independent OR semantics in V1).
+```sh
+sudo systemctl reload micro-waf
+# or directly:
+kill -HUP $(pidof waf)
+```
 
-## Security & operational notes
+`SIGHUP` reopens the log file (for `logrotate`) and reloads config. If the new config is invalid, or manual TLS cert/key material is missing/unreadable/invalid, the reload fails loudly in logs and the **last good runtime stays active**.
 
-- **Strict config/load:** unknown fields, duplicate keys, bad regexes/CIDRs, duplicate route keys/rule IDs/upstream URLs are rejected. Invalid reloads keep the last good runtime.
-- **Normalization (anti-evasion):** iterative percent-decode (bounded, flags over-encoding/loops), path canonicalization (backslash/`//`/dot-segment resolution, lexical `..` handling), control/NUL/invalid-UTF8 flags, bounded JSON scalar extraction (depth/value/byte caps). Original request metadata is not mutated.
-- **XFF safety:** forwarded client IP is used only for trusted peers; untrusted peers cannot spoof client identity.
-- **Rate limiting:** per-route token bucket, keyed by `client_ip` (default) or `header:<name>` with fallback to client IP; bounded memory with TTL eviction.
-- **Logging:** JSON lines with `request_id` correlation; sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API keys/tokens/secrets) are redacted.
-- **Admin endpoints:** bind `server.admin_listen` to an internal address. `/healthz` (liveness), `/readyz` (active runtime ready), `/metrics` (Prometheus text: requests/blocked/monitor/429/upstream errors/reload failures/successes).
-- **No DNS resolution** in CIDR/IP matching.
-- **Certs:** manual cert/key load errors fail loudly. ACME is scoped to configured non-wildcard route hosts and uses HTTP-01 on `http_listen`.
+**Admin endpoints** (bind to loopback/internal only):
 
-## V1 limitations (honest)
+- `GET /healthz` — liveness (`200 ok`)
+- `GET /readyz` — readiness / active runtime present (`200 ready`)
+- `GET /metrics` — Prometheus-style counters (`micro_waf_requests_total`, `blocked_total`, `monitor_total`, `rate_limited_total`, `upstream_errors_total`, `reload_failures_total`, `reload_success_total`)
 
-- Rule engine is deterministic/RE2-based (no ML, no JS challenge solver, no bot score).
-- Body inspection is bounded and buffered up to `max_body_bytes` (large streaming bodies are not fully inspected).
-- No TLS session ticket/key rotation controls beyond Go defaults; no mTLS client auth.
-- No distributed rate-limit state (in-process only).
-- ACME supports non-wildcard hosts (HTTP-01); wildcard/DNS-01 not implemented.
-- No admin API for rule editing (reload is file + SIGHUP / process restart).
-- Metrics are basic counters (no per-route labels to avoid cardinality blowup).
+Do **not** expose the admin listener on a public interface.
+
+**Logs:** JSON lines to stdout (and optional `-log-file`). Sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API keys/tokens/secrets) are redacted.
+
+### 6) Known v0.1.0 limitations
+
+See full notes in [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md). Key limits:
+
+- **No wildcard / DNS-01 ACME yet.** ACME is non-wildcard, HTTP-01 only, scoped to configured non-wildcard route hosts.
+- **No streaming-only body inspection.** Bodies are buffered/bounded by `max_body_bytes` for inspection; oversized bodies return `413`.
+- **`trusted_proxies` must be exact.** Forwarded client IP is trusted only for configured proxy CIDRs; misconfiguration can create spoofing risk (`0.0.0.0/0`/`::/0` rejected).
+- **Admin listener must stay internal.** Admin endpoints are separate and opt-in; never publish them publicly.
+- No distributed rate-limit state, no mTLS client auth, no JS challenge/bot scoring, no admin rule-edit API, basic counters only.
+
+## Config & rule reference (quick)
+
+See [`policies/default.yaml`](policies/default.yaml) for a full annotated example.
+
+- `default_mode`: `enforce` | `monitor` (route can override)
+- `server`: `http_listen`, optional `https_listen`, `redirect_http_to_https`, `admin_listen`, `tls.mode` (`disabled|manual|acme`)
+- `trusted_proxies`: real edge/CDN/LB CIDRs only
+- `normalizer`: `max_decode_rounds`, JSON extraction bounds
+- `upstream_tls`: timeout / handshake timeout defaults
+- `policies[].rules[]`: declarative rules
+- `routes[]`: host + `path_prefix`, per-route mode/body/rate/policies/upstreams
+
+**Rule model (summary):**
+- Targets: `uri_normalized`, `query`, `body_text`, `body_json_values`, `header` (named), `method`, `host`, `client_ip`
+- Operators: RE2 `pattern/regex`, `contains_any`, `cidr` (IP/CIDR; IPv4-mapped IPv6 normalized)
+- Composition: legacy single predicate, `match`, `all_of`, `any_of`
+- Actions: `allow` (terminal), `log` (continues), `block`, `challenge` (terminal; `status_code` 400–599, default 403)
+- Exceptions: legacy regex list, or structured `paths` / `required_headers` (independent OR semantics in V1)
+
+## Security notes
+
+- Strict config/load: invalid configs never go live; reloads are atomic.
+- No DNS resolution in CIDR/IP matching.
+- Request metadata is not mutated by normalization; logs redact sensitive headers.
+- Use `monitor` before `enforce` for new rules.
+- Keep admin endpoints internal and `trusted_proxies` minimal/exact.
 
 ## Development
 
@@ -146,11 +254,12 @@ Exceptions: legacy regex list, or structured `paths` / `required_headers` (indep
 gofmt -l .
 go vet ./...
 go test ./... -count=1
+go test -race ./... -count=1
 ```
 
 ## Layout
 
-```
+```text
 cmd/waf/            entry point (-config validation, -serve data plane)
 internal/config/    schema, strict YAML load, semantic validation
 internal/normalize/ anti-evasion normalization & JSON extraction
@@ -162,5 +271,6 @@ internal/logger/    redacting JSON logger (SIGHUP reopen)
 internal/metrics/   Prometheus-style counters
 policies/           sample config
 deploy/             systemd unit
+docs/releases/      release notes
 Dockerfile          optional container build
 ```
