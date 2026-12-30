@@ -89,6 +89,14 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 	routeID := rr.id
 	mode := rr.mode
 
+	// Reject compressed request bodies: we cannot safely inspect compressed payloads
+	// without bounded decompression. Fail closed with a clear status.
+	if ce := strings.TrimSpace(strings.ToLower(r.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
+		rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "unsupported_content_encoding", StatusCode: http.StatusUnsupportedMediaType, LatencyMS: time.Since(start).Milliseconds(), Error: "content-encoding=" + ce})
+		writeJSON(w, http.StatusUnsupportedMediaType, `{"error":"unsupported_content_encoding"}`)
+		return
+	}
+
 	// Read body with bound.
 	maxBody := route.EffectiveMaxBodyBytes()
 	var bodyBytes []byte

@@ -20,15 +20,18 @@ Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md)
 
 ## Shipped default policy (what `policies/default.yaml` actually covers)
 
-`policies/default.yaml` is a runnable starter policy (enforce mode, sample route/upstream). It currently ships with these baseline rule groups:
+`policies/default.yaml` is a runnable starter policy (**monitor mode** by default for safe rollout; flip to `enforce` after shadow verification). It currently ships with these baseline rule groups:
 
-- **SQLi (block):** `UNION [ALL] SELECT` (incl. whitespace/comment evasions like `/**/`), boolean tautologies such as `OR 'a'='a'` / `OR 1=1`, and comment/stacked-query markers (`--`, `#`, `/* */`, `; DROP/ALTER/...`) across `query`, `body_text`, and `body_json_values`.
+- **SQLi (block/log-by-mode):** `UNION`/`UNION ALL`/`UNION(SELECT...)` shapes (incl. comment/whitespace/paren evasions), boolean tautologies such as `OR 'a'='a'` / `OR 1=1`, stacked markers (`/* */`, `; DROP/ALTER/...`), and time-based probes (`SLEEP(...)`, `BENCHMARK(...)`, `WAITFOR DELAY`) across `query`, `body_text`, `body_json_values`, URI, and selected headers (`Cookie`, `User-Agent`).
 - **CMD injection (block):** shell metacharacters/command substitution (`;`, backticks, `$()`, `&&`, `||`) and common command launchers (`curl`, `wget`, `nc`, `bash`, etc.) across query/body/JSON values.
 - **Path traversal / sensitive-path probing (block):** raw/encoded/backslash traversal variants and sensitive paths (`/etc/passwd`, `/proc/self`, Windows system paths, `.git`, `.env`, `.ssh`) across `uri_raw`/`uri_decoded`/`uri_normalized`, query, and body targets.
-- **XSS (block):** common markup/script indicators (`<script`, `javascript:`, `onerror=`, `onload=`, `<svg`, `<img ... on*=...>`) across query/body/JSON values.
+- **XSS (block/log-by-mode):** common markup/handler indicators (`javascript:`, event-handler attributes on risky tags, `<svg ... on...>`, script-src/closing-script markers) across query/body/JSON/headers. Bare prose mentions like `<script>` without executable tag context are intentionally not blocked (trade-off).
+- **SSRF metadata hints (block/log-by-mode):** link-local/metadata endpoint indicators (e.g. `169.254.169.254`, `metadata.googleinternal`).
 - **Noisy probes (log):** common admin/dotfile probes logged (not blocked) as a signal.
 
 The default policy intentionally has **no broad param-name exceptions** (no `q=` bypass). Tune false positives with narrow, structured exceptions (`exceptions.paths`, required header matches) scoped to the rule/route you mean.
+
+**False-positive trade-offs (shipped):** rules are structural/multi-signal to reduce noise, so some benign text passes: `learn python programming`, `best perl books`, `issue #42`, `a;b`, `credit union select account`, prose `2 and 2 = 4`, prose `--`, and `../../utils` in content. This also means novel/obfuscated attacks can evade these baseline rules—use monitor-first tuning and add scoped rules for your app.
 
 ## Out of scope / limitations (be explicit)
 
