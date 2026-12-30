@@ -92,7 +92,14 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 	// Read body with bound.
 	maxBody := route.EffectiveMaxBodyBytes()
 	var bodyBytes []byte
-	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+	shouldReadBody := r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead
+	if !shouldReadBody && r.Body != nil {
+		// Bounded inspection for non-standard/GET bodies when present.
+		if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+			shouldReadBody = true
+		}
+	}
+	if shouldReadBody {
 		limited := io.LimitReader(r.Body, maxBody+1)
 		b, err := io.ReadAll(limited)
 		_ = r.Body.Close()
@@ -189,15 +196,33 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 
 	// Proxy upstream.
 	up := rr.pickUpstream()
-	// Attach forwarding headers. Do not trust incoming xff unless we are the trusted edge; we set/append safely.
-	appendForwardedFor(r, clientIP)
+	// Normalize forwarding headers: strip spoofed client-supplied values and
+	// forward a canonical client IP. Do not append the WAF's own hop.
+	remoteTrusted := rt.trusted != nil && rt.trusted.IsTrusted(ParseRemoteAddr(r.RemoteAddr))
+	trustedProto := ""
+	if remoteTrusted {
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))) {
+		case "https":
+			trustedProto = "https"
+		case "http":
+			trustedProto = "http"
+		}
+	}
+	r.Header.Del("CF-Connecting-IP")
+	r.Header.Del("True-Client-IP")
+	r.Header.Del("X-Real-IP")
+	if clientIP != "" {
+		r.Header.Set("X-Forwarded-For", clientIP)
+	} else {
+		r.Header.Del("X-Forwarded-For")
+	}
 	r.Header.Set("X-Forwarded-Host", host)
 	if r.TLS != nil {
 		r.Header.Set("X-Forwarded-Proto", "https")
+	} else if trustedProto != "" {
+		r.Header.Set("X-Forwarded-Proto", trustedProto)
 	} else {
-		if r.Header.Get("X-Forwarded-Proto") == "" {
-			r.Header.Set("X-Forwarded-Proto", "http")
-		}
+		r.Header.Set("X-Forwarded-Proto", "http")
 	}
 	r.Header.Set("X-Request-ID", reqID)
 
@@ -259,23 +284,6 @@ func (rt *Runtime) evaluate(routeID string, rr *routeRuntime, r *http.Request, c
 		return "log", firstLog, norm
 	}
 	return "allow", nil, norm
-}
-
-func appendForwardedFor(r *http.Request, clientIP string) {
-	if clientIP == "" {
-		return
-	}
-	prior := r.Header.Get("X-Forwarded-For")
-	if prior == "" {
-		r.Header.Set("X-Forwarded-For", clientIP)
-	} else {
-		// Don't append if it's already the last hop
-		parts := strings.Split(prior, ",")
-		last := strings.TrimSpace(parts[len(parts)-1])
-		if last != clientIP {
-			r.Header.Set("X-Forwarded-For", prior+", "+clientIP)
-		}
-	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body string) {

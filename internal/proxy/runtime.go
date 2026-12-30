@@ -191,18 +191,44 @@ func BuildRuntimeFromConfig(cfg *config.Config, lg *logger.Logger) (*Runtime, er
 }
 
 func newSingleHostProxy(target *url.URL, ut config.UpstreamTLS, u config.Upstream, lg *logger.Logger) *httputil.ReverseProxy {
-	rp := httputil.NewSingleHostReverseProxy(target)
-	origDirector := rp.Director
 	tlsServerName := strings.TrimSpace(u.TLSServerName)
-	rp.Director = func(req *http.Request) {
-		origDirector(req)
-		// Preserve original host for upstream routing via X-Forwarded-Host;
-		// SingleHostReverseProxy sets req.Host to target. Override SNI name when configured.
-		if tlsServerName != "" {
-			req.Host = tlsServerName
-		}
-		// Clean hop-by-hop headers on the proxied request.
-		cleanHopByHop(req.Header)
+	targetQuery := target.RawQuery
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			// Capture normalized forwarding headers set by the WAF handler.
+			xff := pr.In.Header.Get("X-Forwarded-For")
+			xfh := pr.In.Header.Get("X-Forwarded-Host")
+			xfp := pr.In.Header.Get("X-Forwarded-Proto")
+			xrid := pr.In.Header.Get("X-Request-ID")
+			pr.SetURL(target)
+			// Preserve target query semantics like NewSingleHostReverseProxy.
+			if targetQuery == "" || pr.In.URL.RawQuery == "" {
+				pr.Out.URL.RawQuery = targetQuery + pr.In.URL.RawQuery
+			} else {
+				pr.Out.URL.RawQuery = targetQuery + "&" + pr.In.URL.RawQuery
+			}
+			// Restore normalized forwarding headers (SetURL may set X-Forwarded-Host).
+			if xff != "" {
+				pr.Out.Header.Set("X-Forwarded-For", xff)
+			} else {
+				pr.Out.Header.Del("X-Forwarded-For")
+			}
+			if xfh != "" {
+				pr.Out.Header.Set("X-Forwarded-Host", xfh)
+			}
+			if xfp != "" {
+				pr.Out.Header.Set("X-Forwarded-Proto", xfp)
+			}
+			if xrid != "" {
+				pr.Out.Header.Set("X-Request-ID", xrid)
+			}
+			// SNI/upstream Host override when configured.
+			if tlsServerName != "" {
+				pr.Out.Host = tlsServerName
+			}
+			// Clean hop-by-hop headers on the proxied request.
+			cleanHopByHop(pr.Out.Header)
+		},
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
