@@ -359,10 +359,15 @@ func TestBypassRegression_ShippedDefaultPolicy_DummyBackend(t *testing.T) {
 		})
 	}
 
-	// Gzip/compressed body must be rejected safely (415), not inspected unsafely.
+	// Invalid gzip body must be rejected safely.
 	resp, body := do(http.MethodPost, "/api/login", `{"user":"admin"}`, map[string]string{"Content-Type": "application/json", "Content-Encoding": "gzip"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid gzip body, got %d body=%s", resp.StatusCode, body)
+	}
+	// Unsupported encoding rejected.
+	resp, body = do(http.MethodPost, "/api/login", `{"user":"admin"}`, map[string]string{"Content-Type": "application/json", "Content-Encoding": "br"})
 	if resp.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("expected 415 for gzip content-encoding, got %d body=%s", resp.StatusCode, body)
+		t.Fatalf("expected 415 for unsupported content-encoding, got %d body=%s", resp.StatusCode, body)
 	}
 
 	// Outbound forwarded-header hygiene: spoofed client headers must not reach upstream;

@@ -1,0 +1,3 @@
+[
+  {"route":"/search","parameter":"q","class":"sqli","target":"query","method":"GET"}
+]

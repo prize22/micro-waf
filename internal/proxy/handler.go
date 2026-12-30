@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -51,6 +54,16 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 	}
 	ctx := context.WithValue(r.Context(), requestIDKey, reqID)
 	r = r.WithContext(ctx)
+
+	if rt.inflight != nil {
+		select {
+		case rt.inflight <- struct{}{}:
+			defer func() { <-rt.inflight }()
+		default:
+			writeJSON(w, http.StatusServiceUnavailable, `{"error":"too_many_requests_inflight"}`)
+			return
+		}
+	}
 	w.Header().Set("X-Request-ID", reqID)
 
 	clientIP := ExtractClientIP(r.RemoteAddr, r.Header, rt.trusted)
@@ -108,16 +121,22 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 		}
 	}
 
-	// Reject compressed request bodies: we cannot safely inspect compressed payloads
-	// without bounded decompression. Fail closed with a clear status.
-	if ce := strings.TrimSpace(strings.ToLower(r.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
-		rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "unsupported_content_encoding", StatusCode: http.StatusUnsupportedMediaType, LatencyMS: time.Since(start).Milliseconds(), Error: "content-encoding=" + ce})
-		writeJSON(w, http.StatusUnsupportedMediaType, `{"error":"unsupported_content_encoding"}`)
+	// WebSocket/upgrade pass-through: after route + trusted-proxy IP + rate-limit checks,
+	// skip body buffering/inspection and proxy the upgrade.
+	if isWebSocketUpgrade(r) {
+		rt.proxyUpgrade(w, r, mgr, rr, routeID, host, clientIP, mode, start, reqID)
 		return
 	}
 
 	// Read body with bound.
 	maxBody := route.EffectiveMaxBodyBytes()
+	if rt.bodyBudget != nil && !rt.bodyBudget.tryAcquire(maxBody) {
+		writeJSON(w, http.StatusServiceUnavailable, `{"error":"body_budget_exceeded"}`)
+		return
+	}
+	if rt.bodyBudget != nil {
+		defer rt.bodyBudget.release(maxBody)
+	}
 	var bodyBytes []byte
 	shouldReadBody := r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead
 	if !shouldReadBody && r.Body != nil {
@@ -147,8 +166,30 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bodyBytes)), nil }
 	}
 
+	// Bounded decompression for inspection (gzip/deflate). Unsupported encodings rejected.
+	inspectBody := bodyBytes
+	if ce := strings.TrimSpace(strings.ToLower(r.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
+		dec, decErr := decodeBodyForInspection(ce, bodyBytes, maxBody)
+		if decErr != nil {
+			status := http.StatusUnsupportedMediaType
+			msg := `{"error":"unsupported_content_encoding"}`
+			if strings.Contains(decErr.Error(), "too_large") {
+				status = http.StatusRequestEntityTooLarge
+				msg = `{"error":"request_body_too_large"}`
+			}
+			if strings.Contains(decErr.Error(), "invalid") {
+				status = http.StatusBadRequest
+				msg = `{"error":"invalid_body_encoding"}`
+			}
+			rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "body_decode_error", StatusCode: status, LatencyMS: time.Since(start).Milliseconds(), Error: decErr.Error()})
+			writeJSON(w, status, msg)
+			return
+		}
+		inspectBody = dec
+	}
+
 	// Evaluate WAF rules.
-	action, matched, norm := rt.evaluate(routeID, rr, r, clientIP, bodyBytes)
+	action, matched, norm := rt.evaluate(routeID, rr, r, clientIP, inspectBody)
 
 	// Handle WAF decision.
 	switch action {
@@ -252,6 +293,46 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 	})
 }
 
+func isWebSocketUpgrade(r *http.Request) bool {
+	conn := strings.ToLower(r.Header.Get("Connection"))
+	up := strings.ToLower(r.Header.Get("Upgrade"))
+	return strings.Contains(conn, "upgrade") && up == "websocket"
+}
+
+func (rt *Runtime) proxyUpgrade(w http.ResponseWriter, r *http.Request, mgr *Manager, rr *routeRuntime, routeID, host, clientIP, mode string, start time.Time, reqID string) {
+	up := rr.pickUpstream()
+	remoteTrusted := rt.trusted != nil && rt.trusted.IsTrusted(ParseRemoteAddr(r.RemoteAddr))
+	trustedProto := ""
+	if remoteTrusted {
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))) {
+		case "https":
+			trustedProto = "https"
+		case "http":
+			trustedProto = "http"
+		}
+	}
+	r.Header.Del("CF-Connecting-IP")
+	r.Header.Del("True-Client-IP")
+	r.Header.Del("X-Real-IP")
+	if clientIP != "" {
+		r.Header.Set("X-Forwarded-For", clientIP)
+	} else {
+		r.Header.Del("X-Forwarded-For")
+	}
+	r.Header.Set("X-Forwarded-Host", host)
+	if r.TLS != nil {
+		r.Header.Set("X-Forwarded-Proto", "https")
+	} else if trustedProto != "" {
+		r.Header.Set("X-Forwarded-Proto", trustedProto)
+	} else {
+		r.Header.Set("X-Forwarded-Proto", "http")
+	}
+	r.Header.Set("X-Request-ID", reqID)
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	up.proxy.ServeHTTP(rec, r)
+	rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: r.URL.Path, ClientIP: clientIP, Action: "proxied_upgrade", Mode: mode, StatusCode: rec.status, LatencyMS: time.Since(start).Milliseconds(), Upstream: up.target.String()})
+}
+
 func (rt *Runtime) evaluate(routeID string, rr *routeRuntime, r *http.Request, clientIP string, bodyBytes []byte) (string, *rules.MatchResult, rules.Normalized) {
 	req := rules.Request{
 		Method:      r.Method,
@@ -321,4 +402,34 @@ func (sr *statusRecorder) Write(b []byte) (int, error) {
 		sr.WriteHeader(http.StatusOK)
 	}
 	return sr.ResponseWriter.Write(b)
+}
+
+func decodeBodyForInspection(encoding string, body []byte, maxBytes int64) ([]byte, error) {
+	enc := strings.TrimSpace(strings.ToLower(encoding))
+	if enc == "" || enc == "identity" {
+		return body, nil
+	}
+	var r io.ReadCloser
+	var err error
+	switch enc {
+	case "gzip", "x-gzip":
+		r, err = gzip.NewReader(bytes.NewReader(body))
+	case "deflate":
+		r, err = zlib.NewReader(bytes.NewReader(body))
+	default:
+		return nil, fmt.Errorf("unsupported_content_encoding:%s", enc)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid:%w", err)
+	}
+	defer r.Close()
+	limited := io.LimitReader(r, maxBytes+1)
+	out, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("invalid:%w", err)
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, fmt.Errorf("too_large")
+	}
+	return out, nil
 }
