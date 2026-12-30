@@ -61,7 +61,8 @@ type MatchResult struct {
 
 // Engine evaluates compiled policies against requests.
 type Engine struct {
-	limits normalize.Limits
+	limits      normalize.Limits
+	disabledIDs map[string]bool
 }
 
 // NewEngine creates an engine with the given normalization limits.
@@ -69,7 +70,19 @@ func NewEngine(limits normalize.Limits) *Engine {
 	if limits.MaxDecodeRounds <= 0 {
 		limits = normalize.DefaultLimits()
 	}
-	return &Engine{limits: limits}
+	return &Engine{limits: limits, disabledIDs: map[string]bool{}}
+}
+
+// SetDisabledRuleIDs configures exact rule IDs to skip (native/virtual-patch kill-switch).
+func (e *Engine) SetDisabledRuleIDs(ids []string) {
+	m := map[string]bool{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			m[id] = true
+		}
+	}
+	e.disabledIDs = m
 }
 
 // Normalize derives bounded, audit-safe views from req.
@@ -155,6 +168,9 @@ func (e *Engine) EvaluateFirst(policies []Policy, req Request) (*MatchResult, No
 }
 
 func (e *Engine) evalRule(policy string, r *Rule, req Request, norm Normalized) (MatchResult, bool) {
+	if e.disabledIDs != nil && e.disabledIDs[r.ID] {
+		return MatchResult{}, false
+	}
 	// Exceptions first.
 	if ruleExcepted(r, req, norm) {
 		return MatchResult{}, false

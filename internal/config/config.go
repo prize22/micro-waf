@@ -66,11 +66,38 @@ const (
 // is set.
 const DefaultMode = ModeEnforce
 
+// Engine selects the detection backend.
+const (
+	EngineNative    = "native"
+	EngineCorazaCRS = "coraza+crs"
+	EngineHybrid    = "hybrid"
+)
+
+// FailMode controls behavior on engine/inspection errors.
+const (
+	FailClosed = "closed"
+	FailOpen   = "open"
+)
+
 // Config is the root configuration document.
 type Config struct {
 	// DefaultMode is the fleet-wide enforcement mode; routes may override
 	// it with their own mode.
 	DefaultMode string `yaml:"default_mode,omitempty"`
+
+	// Engine selects detection backend: native (default), coraza+crs, hybrid.
+	Engine string `yaml:"engine,omitempty"`
+
+	// FailMode controls engine/inspection/backend fault handling: closed (default) or open.
+	FailMode string `yaml:"fail_mode,omitempty"`
+
+	// DisabledRuleIDs disables native rule IDs and/or Coraza/CRS rule IDs by exact ID.
+	DisabledRuleIDs []string `yaml:"disabled_rule_ids,omitempty"`
+
+	// MaxInflight limits concurrent in-flight requests globally (0 = disabled).
+	MaxInflight int `yaml:"max_inflight,omitempty"`
+	// MaxBodyBytesGlobal limits total bytes buffered across concurrent requests (0 = disabled).
+	MaxBodyBytesGlobal int64 `yaml:"max_body_bytes_global,omitempty"`
 
 	Server ServerConfig `yaml:"server"`
 

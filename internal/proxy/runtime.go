@@ -22,16 +22,49 @@ import (
 	"github.com/prize22/micro-waf/internal/rules"
 )
 
+type bodyBudget struct {
+	mu   sync.Mutex
+	used int64
+	max  int64
+}
+
+func (b *bodyBudget) tryAcquire(n int64) bool {
+	if b == nil || b.max <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > b.max {
+		return false
+	}
+	b.used += n
+	return true
+}
+func (b *bodyBudget) release(n int64) {
+	if b == nil || b.max <= 0 || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	b.mu.Unlock()
+}
+
 // Runtime is the hot-swappable serving state.
 type Runtime struct {
-	cfg     *config.Config
-	router  *router.Router
-	engine  *rules.Engine
-	trusted *TrustedProxies
-	log     *logger.Logger
-	routes  []*routeRuntime
-	byKey   map[string]*routeRuntime
-	metrics *metrics.Metrics
+	cfg        *config.Config
+	router     *router.Router
+	engine     *rules.Engine
+	trusted    *TrustedProxies
+	log        *logger.Logger
+	routes     []*routeRuntime
+	byKey      map[string]*routeRuntime
+	metrics    *metrics.Metrics
+	failOpen   bool
+	inflight   chan struct{}
+	bodyBudget *bodyBudget
 }
 
 type routeRuntime struct {
@@ -142,6 +175,7 @@ func BuildRuntimeFromConfig(cfg *config.Config, lg *logger.Logger) (*Runtime, er
 		limits.MaxJSONBytes = cfg.Normalizer.MaxJSONBytes
 	}
 	eng := rules.NewEngine(limits)
+	eng.SetDisabledRuleIDs(cfg.DisabledRuleIDs)
 
 	policyByName := map[string]rules.Policy{}
 	for i := range cfg.Policies {
@@ -149,6 +183,13 @@ func BuildRuntimeFromConfig(cfg *config.Config, lg *logger.Logger) (*Runtime, er
 	}
 
 	rt := &Runtime{cfg: cfg, router: rtr, engine: eng, trusted: trusted, log: lg, byKey: map[string]*routeRuntime{}}
+	rt.failOpen = cfg.FailMode == config.FailOpen
+	if cfg.MaxInflight > 0 {
+		rt.inflight = make(chan struct{}, cfg.MaxInflight)
+	}
+	if cfg.MaxBodyBytesGlobal > 0 {
+		rt.bodyBudget = &bodyBudget{max: cfg.MaxBodyBytesGlobal}
+	}
 
 	for i := range cfg.Routes {
 		cr := cfg.Routes[i]

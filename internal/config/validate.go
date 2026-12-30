@@ -36,6 +36,8 @@ func Validate(cfg *Config) error {
 	v := &validator{}
 
 	v.validateModes(cfg)
+	v.validateEngineFailMode(cfg)
+	v.validateLimits(cfg)
 	v.validateServer(&cfg.Server)
 	v.validateTrustedProxies(cfg.TrustedProxies)
 	v.validateUpstreamTLS(&cfg.UpstreamTLS)
@@ -102,6 +104,44 @@ func (v *validator) validateModes(cfg *Config) {
 		default:
 			v.addf("routes[%d].mode: %q is not valid (want %q or %q)", i, cfg.Routes[i].Mode, ModeMonitor, ModeEnforce)
 		}
+	}
+}
+
+func (v *validator) validateEngineFailMode(cfg *Config) {
+	switch cfg.Engine {
+	case "", EngineNative, EngineCorazaCRS, EngineHybrid:
+	default:
+		v.addf("engine: %q is not valid (want %q, %q, or %q)", cfg.Engine, EngineNative, EngineCorazaCRS, EngineHybrid)
+	}
+	if cfg.Engine == EngineCorazaCRS || cfg.Engine == EngineHybrid {
+		v.addf("engine: %q requested but Coraza/CRS engine is not built into this binary (offline CRS bundle not embedded in this build); use %q or build with coraza support", cfg.Engine, EngineNative)
+	}
+	switch cfg.FailMode {
+	case "", FailClosed, FailOpen:
+	default:
+		v.addf("fail_mode: %q is not valid (want %q or %q)", cfg.FailMode, FailClosed, FailOpen)
+	}
+	seen := map[string]bool{}
+	for i, id := range cfg.DisabledRuleIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			v.addf("disabled_rule_ids[%d]: empty", i)
+			continue
+		}
+		if seen[id] {
+			v.addf("disabled_rule_ids[%d]: duplicate %q", i, id)
+			continue
+		}
+		seen[id] = true
+	}
+}
+
+func (v *validator) validateLimits(cfg *Config) {
+	if cfg.MaxInflight < 0 {
+		v.addf("max_inflight: must be >= 0")
+	}
+	if cfg.MaxBodyBytesGlobal < 0 {
+		v.addf("max_body_bytes_global: must be >= 0")
 	}
 }
 
