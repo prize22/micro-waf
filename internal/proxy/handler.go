@@ -151,8 +151,11 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 		_ = r.Body.Close()
 		if err != nil {
 			rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "body_read_error", StatusCode: http.StatusBadRequest, LatencyMS: time.Since(start).Milliseconds(), Error: err.Error()})
-			writeJSON(w, http.StatusBadRequest, `{"error":"invalid_body"}`)
-			return
+			if !rt.failOpen {
+				writeJSON(w, http.StatusBadRequest, `{"error":"invalid_body"}`)
+				return
+			}
+			bodyBytes = nil
 		}
 		if int64(len(b)) > maxBody {
 			rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "body_too_large", StatusCode: http.StatusRequestEntityTooLarge, LatencyMS: time.Since(start).Milliseconds()})
@@ -182,10 +185,34 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 				msg = `{"error":"invalid_body_encoding"}`
 			}
 			rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "body_decode_error", StatusCode: status, LatencyMS: time.Since(start).Milliseconds(), Error: decErr.Error()})
-			writeJSON(w, status, msg)
-			return
+			if !rt.failOpen {
+				writeJSON(w, status, msg)
+				return
+			}
+			inspectBody = nil
+		} else {
+			inspectBody = dec
 		}
-		inspectBody = dec
+	}
+	// Bounded multipart extraction for inspection.
+	if len(inspectBody) > 0 && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		text, mpErr := extractMultipartForInspection(r.Header.Get("Content-Type"), inspectBody, maxBody)
+		if mpErr != nil {
+			status := http.StatusBadRequest
+			msg := `{"error":"invalid_multipart"}`
+			if strings.Contains(mpErr.Error(), "too_large") {
+				status = http.StatusRequestEntityTooLarge
+				msg = `{"error":"request_body_too_large"}`
+			}
+			rt.log.Log(logger.Event{Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID, Method: r.Method, Host: host, Path: path, ClientIP: clientIP, Action: "multipart_error", StatusCode: status, LatencyMS: time.Since(start).Milliseconds(), Error: mpErr.Error()})
+			if !rt.failOpen {
+				writeJSON(w, status, msg)
+				return
+			}
+			inspectBody = nil
+		} else {
+			inspectBody = []byte(text)
+		}
 	}
 
 	// Evaluate WAF rules.
@@ -344,11 +371,15 @@ func (rt *Runtime) evaluate(routeID string, rr *routeRuntime, r *http.Request, c
 		ContentType: r.Header.Get("Content-Type"),
 	}
 	if len(bodyBytes) > 0 {
-		req.BodyText = string(bodyBytes)
-		// pass body as JSON if it looks like JSON
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
-		if strings.Contains(ct, "json") || (len(bodyBytes) > 0 && (bodyBytes[0] == '{' || bodyBytes[0] == '[')) {
+		// Multipart is pre-extracted by handler into inspect text.
+		if strings.Contains(ct, "multipart/form-data") {
+			req.BodyText = string(bodyBytes)
+		} else if strings.Contains(ct, "json") || (len(bodyBytes) > 0 && (bodyBytes[0] == '{' || bodyBytes[0] == '[')) {
+			req.BodyText = string(bodyBytes)
 			req.BodyJSON = bodyBytes
+		} else {
+			req.BodyText = string(bodyBytes)
 		}
 	}
 
