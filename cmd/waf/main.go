@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/prize22/micro-waf/internal/config"
 	"github.com/prize22/micro-waf/internal/logger"
 	"github.com/prize22/micro-waf/internal/proxy"
+	"github.com/prize22/micro-waf/internal/rules"
 )
 
 func main() {
@@ -30,6 +32,7 @@ func main() {
 	serve := flag.Bool("serve", false, "start the proxy data path")
 	logFile := flag.String("log-file", "", "optional JSON log file path (stdout is always used)")
 	adminListen := flag.String("admin-listen", "", "optional admin listen address for /healthz,/readyz,/metrics (overrides config)")
+	snippetIn := flag.String("snippet-in", "", "optional JSON findings file to render as a scoped YAML rule snippet (no serve)")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -45,6 +48,14 @@ func main() {
 	}
 	_ = lf
 	defer lg.Close()
+
+	if strings.TrimSpace(*snippetIn) != "" {
+		if err := renderSnippet(*snippetIn); err != nil {
+			fmt.Fprintf(os.Stderr, "waf: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if !*serve {
 		fmt.Println("waf: configuration OK")
@@ -364,4 +375,25 @@ func splitHostPortDefault(addr, def string) (string, string, error) {
 		return parts[0], parts[1], nil
 	}
 	return addr, def, nil
+}
+
+func renderSnippet(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read snippet input: %w", err)
+	}
+	var findings []rules.Finding
+	if err := json.Unmarshal(b, &findings); err != nil {
+		var one rules.Finding
+		if err2 := json.Unmarshal(b, &one); err2 != nil {
+			return fmt.Errorf("parse findings JSON: %w", err)
+		}
+		findings = []rules.Finding{one}
+	}
+	out, err := rules.RenderSnippet(findings)
+	if err != nil {
+		return err
+	}
+	fmt.Print(out)
+	return nil
 }

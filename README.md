@@ -18,6 +18,37 @@ It is built for real-world deployment shapes: a `.com` behind Cloudflare/Nginx/A
 
 Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md)
 
+## Shipped default policy (what `policies/default.yaml` actually covers)
+
+`policies/default.yaml` is a runnable starter policy (enforce mode, sample route/upstream). It currently ships with these baseline rule groups:
+
+- **SQLi (block):** `UNION [ALL] SELECT` (incl. whitespace/comment evasions like `/**/`), boolean tautologies such as `OR 'a'='a'` / `OR 1=1`, and comment/stacked-query markers (`--`, `#`, `/* */`, `; DROP/ALTER/...`) across `query`, `body_text`, and `body_json_values`.
+- **CMD injection (block):** shell metacharacters/command substitution (`;`, backticks, `$()`, `&&`, `||`) and common command launchers (`curl`, `wget`, `nc`, `bash`, etc.) across query/body/JSON values.
+- **Path traversal / sensitive-path probing (block):** raw/encoded/backslash traversal variants and sensitive paths (`/etc/passwd`, `/proc/self`, Windows system paths, `.git`, `.env`, `.ssh`) across `uri_raw`/`uri_decoded`/`uri_normalized`, query, and body targets.
+- **XSS (block):** common markup/script indicators (`<script`, `javascript:`, `onerror=`, `onload=`, `<svg`, `<img ... on*=...>`) across query/body/JSON values.
+- **Noisy probes (log):** common admin/dotfile probes logged (not blocked) as a signal.
+
+The default policy intentionally has **no broad param-name exceptions** (no `q=` bypass). Tune false positives with narrow, structured exceptions (`exceptions.paths`, required header matches) scoped to the rule/route you mean.
+
+## Out of scope / limitations (be explicit)
+
+- **Not full CRS/WAF parity.** This is a small, auditable baseline rule engine (RE2 predicates), not a ModSecurity/OWASP CRS replacement.
+- **No full protocol/parser coverage.** It inspects normalized request metadata, query strings, bounded bodies, and extracted JSON scalar values; it does not deeply parse every content type (multipart, XML, GraphQL AST, binary formats, etc.).
+- **No streaming-body / chunk-by-chunk inspection.** Bodies are read up to `max_body_bytes` for inspection, then forwarded.
+- **No automatic HTTPS/DNS-01 ACME.** ACME is **HTTP-01 only** (port 80 challenge). Use manual certs or an edge-terminated TLS topology for DNS-01/wildcard/complex cases.
+- **Rule quality is your responsibility.** Start in `monitor`, review logs, then enforce. Regex rules can miss novel payloads and can also create false positives if written too broadly.
+
+## Monitor vs enforce
+
+- **`monitor`**: evaluate rules and log `monitor_block` / `monitor_challenge` decisions, but forward the request upstream. Use this for safe rollout/tuning.
+- **`enforce`**: apply blocking/challenge actions (e.g. `403`/`429`). Use after validating false-positive rate on real traffic.
+
+Invalid configs are rejected and never swapped in (reload/serve fails closed on bad config).
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
+
 ## How it works (request pipeline)
 
 For each incoming request, micro-waf processes it in this order:
@@ -25,11 +56,11 @@ For each incoming request, micro-waf processes it in this order:
 1. **Trusted-proxy client IP check** — If the immediate peer is in `trusted_proxies`, the WAF safely reads `X-Forwarded-For` / `CF-Connecting-IP` (right-to-left, stripping trusted hops) to get the real client IP. If the peer is *not* trusted, forwarded headers are ignored (anti-spoofing).
 2. **Route match** — The request is matched by normalized `Host` (case-folded, port-stripped) + longest boundary-aware `path_prefix`. Exact host beats `*.wildcard` (a wildcard does not match the apex).
 3. **Per-route rate limit** — Token-bucket limit is applied (keyed by client IP by default, or a configured header with client-IP fallback). Over-limit requests get `429`.
-4. **Body bound** — The request body is read up to the route’s `max_body_bytes` (default 10 MiB). Oversized bodies are rejected (`413`); allowed bodies are preserved for upstream forwarding.
-5. **Anti-evasion normalizer** — The WAF builds *normalized* views for inspection (without mutating original request metadata): iterative percent-decode (bounded, flags loops/over-encoding), path canonicalization (`\`, `//`, dot-segment/`..` lexical resolution), control/NUL/invalid-UTF8 flags, and bounded JSON scalar extraction (depth/value/byte caps).
-6. **Rule engine** — Compiled RE2/predicate rules evaluate normalized targets (`uri_normalized`, `query`, `body_text`, `body_json_values`, headers, method, host, client_ip). Actions: `allow`, `log`, `challenge`, `block` (with structured path/header exceptions).
+4. **Body bound / inspection input** — Request bodies are read (bounded by the route’s `max_body_bytes`, default 10 MiB) for `POST`/`PUT`/`PATCH` and also for bounded non-standard/`GET` bodies when present. Oversized bodies are rejected (`413`); allowed bodies are preserved for upstream forwarding.
+5. **Anti-evasion normalizer** — The WAF builds *normalized* views for inspection (without mutating original request metadata): iterative percent-decode (bounded, flags loops/over-encoding), query decoding treats `+` as space (form semantics) while path decoding does not, malformed `%` escapes are isolated/flagged without aborting decoding of the rest of the query, path canonicalization (`\`, `//`, dot-segment/`..` lexical resolution), control/NUL/invalid-UTF8 flags, and bounded JSON scalar extraction (depth/value/byte caps). Traversal signals remain inspectable via raw/decoded path targets as well as the canonical normalized path.
+6. **Rule engine** — Compiled RE2/predicate rules evaluate targets (`uri_raw`, `uri_decoded`, `uri_normalized`, `query`, `body_text`, `body_json_values`, headers, method, host, client_ip). Actions: `allow`, `log`, `challenge`, `block` (with structured path/header exceptions). The shipped default policy avoids broad param-name exceptions (for example a global `q=` bypass) because a benign parameter must not disable detection for other parameters or the whole request.
 7. **Monitor / enforce decision** — In `monitor` mode, matches are logged as “would block/challenge” but the request is forwarded. In `enforce` mode, blocking actions are enforced. Invalid/unsafe config never goes live (validation happens before swap).
-8. **Weighted upstream proxy** — Allowed requests are forwarded via `httputil.ReverseProxy` to weighted upstreams (weight `0` drains an upstream), with hop-by-hop header cleanup and redacted JSON audit logging (`request_id`, route, rule, action, status, latency, normalization flags).
+8. **Weighted upstream proxy** — Allowed requests are forwarded via `httputil.ReverseProxy` to weighted upstreams (weight `0` drains an upstream), with hop-by-hop header cleanup and redacted JSON audit logging (`request_id`, route, rule, action, status, latency, normalization flags). Outbound forwarding headers are normalized: spoofed client `X-Forwarded-For`/`CF-Connecting-IP`/`True-Client-IP`/`X-Real-IP` are not trusted/passed through; `X-Forwarded-For` is set to the derived client IP (per `trusted_proxies`), and the WAF's own hop is not duplicated.
 
 ## Step-by-step guide
 

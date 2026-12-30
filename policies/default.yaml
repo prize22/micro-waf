@@ -1,115 +1,154 @@
 # =============================================================================
-# Micro-WAF — default configuration sample (Stage 1)
+# Micro-WAF — shipped default policy (v0.1.x)
 #
-# This file is loaded and validated by `go test ./...` and by
-# `waf -check`. It is deliberately runnable as-is: plaintext listener only,
-# no certificate material. The commented blocks show the three supported
-# edge topologies.
+# Runnable sample: plaintext listener only, no certificate material.
+# Tune/extend for your app. Start in monitor mode on real traffic, then enforce.
 #
-# Validation is strict: unknown fields, duplicate keys, unknown policies,
-# bad regexes, duplicate rule IDs / upstream URLs, and malformed hosts or
-# prefixes are all rejected at load time — a configuration that cannot be
-# fully validated never becomes active.
+# Strict validation: unknown fields, duplicate keys, bad regexes/CIDRs, unknown
+# policy refs, duplicate rule IDs/routes/upstreams all fail load/reload.
 # =============================================================================
 
-# Fleet-wide enforcement mode; routes may override with `mode:`.
-#   monitor — inspect and log, never block (safe rollout posture)
-#   enforce — apply blocking actions
 default_mode: enforce
 
 server:
-  # Plaintext listener. Required in every topology.
   http_listen: ":8080"
+  # admin_listen: "127.0.0.1:9090"   # keep internal if enabled
 
-  # --- Topology 1: direct TLS on this box ----------------------------------
+  # TLS examples (choose one topology):
+  # tls:
+  #   mode: manual
+  #   cert_file: /etc/micro-waf/tls/fullchain.pem
+  #   key_file:  /etc/micro-waf/tls/privkey.pem
   # https_listen: ":443"
   # redirect_http_to_https: true
-  # tls_cert_file: /etc/waf/tls/fullchain.pem
-  # tls_key_file: /etc/waf/tls/privkey.pem
   #
-  # --- Topology 1b: direct TLS via ACME (wired in Stage 4) ------------------
+  # tls:
+  #   mode: acme
+  #   acme:
+  #     enabled: true
+  #     email: ops@example.com
+  #     cache_dir: /var/lib/micro-waf/acme
   # https_listen: ":443"
   # redirect_http_to_https: true
-  # acme:
-  #   enabled: true
-  #   email: ops@example.com
-  #   cache_dir: /var/lib/waf/acme
-  #
-  # --- Topology 2: behind Cloudflare / ALB / nginx / Caddy ------------------
-  # Leave https_listen unset and populate trusted_proxies below so only the
-  # CDN/LB's X-Forwarded-For (and CF-Connecting-IP) headers are trusted.
 
-# --- Topology 2: proxies whose forwarded headers this WAF will trust --------
-# Cloudflare's published ranges (https://www.cloudflare.com/ips/):
 # trusted_proxies:
-#   - 173.245.48.0/20
-#   - 10.0.0.0/8
-#   - 172.64.0.0/13
-# Private-LB example:
-# trusted_proxies:
-#   - 10.0.0.0/8
-# 0.0.0.0/0 and ::/0 are rejected: they would make every client trusted.
+#   - 203.0.113.0/24   # replace with your real CDN/LB CIDRs only
 
-# Upstream (origin) connection defaults. Both fields are optional; omitted
-# values select 30s total / 10s TLS handshake.
 upstream_tls:
   timeout_seconds: 30
   handshake_timeout_seconds: 10
 
-# ---------------------------------------------------------------------------
-# Policies: named rule bundles that routes reference by name.
-# Every pattern is RE2 (linear-time — ReDoS-safe) and compiled at load time.
-# Actions: allow | log | challenge | block. Exceptions veto a match when they
-# match the same target.
-# ---------------------------------------------------------------------------
 policies:
   - name: sqli-basic
     rules:
       - id: sqli-union-select
-        description: UNION SELECT injection in the query string
-        target: query
-        pattern: '(?i)\bUNION\b[\s/*]{0,20}\bSELECT\b'
+        description: UNION [ALL] SELECT (incl. comment/whitespace evasions)
+        severity: high
+        any_of:
+          - target: query
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\b(?:all|distinct|select)\b[\s/*+]{0,40}\bselect\b'
+          - target: body_text
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\b(?:all|distinct|select)\b[\s/*+]{0,40}\bselect\b'
+          - target: body_json_values
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\b(?:all|distinct|select)\b[\s/*+]{0,40}\bselect\b'
+          - target: query
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\bselect\b'
+          - target: body_text
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\bselect\b'
+          - target: body_json_values
+            regex: '(?i)\bunion\b[\s/*+]{1,40}\bselect\b'
         action: block
         status_code: 403
-        exceptions:
-          - '(?i)^(search|q|filter)='
-      - id: sqli-boolean-blind
-        description: boolean-based blind SQLi probing (1=1 style)
-        target: query
-        pattern: '(?i)\b(and|or)\b\s+\d+\s*=\s*\d+'
+
+      - id: sqli-boolean-tautology
+        description: boolean tautology / string-equality SQLi
+        severity: high
+        any_of:
+          - target: query
+            regex: "(?i)(?:\\b(?:or|and)\\b[\\s/*+]+(?:'?[\\w]+\"?'?[\\s/*+]*=[\\s/*+]*'?[\"]?[\\w]+\"?'?|\\d+[\\s/*+]*=[\\s/*+]*\\d+|true\\b))"
+          - target: body_text
+            regex: "(?i)(?:\\b(?:or|and)\\b[\\s/*+]+(?:'?[\\w]+\"?'?[\\s/*+]*=[\\s/*+]*'?[\"]?[\\w]+\"?'?|\\d+[\\s/*+]*=[\\s/*+]*\\d+|true\\b))"
+          - target: body_json_values
+            regex: "(?i)(?:\\b(?:or|and)\\b[\\s/*+]+(?:'?[\\w]+\"?'?[\\s/*+]*=[\\s/*+]*'?[\"]?[\\w]+\"?'?|\\d+[\\s/*+]*=[\\s/*+]*\\d+|true\\b))"
         action: block
         status_code: 403
-      - id: sqli-error-probe
-        description: SQL error-token probes in the request body
-        target: body_text
-        pattern: '(?i)(sqlstate|sqlite3|mysql_|pg_query|ora-\d{5})'
-        action: log
+
+      - id: sqli-comment-or-stacked
+        description: SQL comment/stacked-query markers in injection context
+        severity: high
+        any_of:
+          - target: query
+            regex: "(?i)(?:--|#|/\\*|\\*/|;[\\s/*+]*(?:drop|alter|insert|update|delete|select|union)\\b)"
+          - target: body_text
+            regex: "(?i)(?:--|#|/\\*|\\*/|;[\\s/*+]*(?:drop|alter|insert|update|delete|select|union)\\b)"
+          - target: body_json_values
+            regex: "(?i)(?:--|#|/\\*|\\*/|;[\\s/*+]*(?:drop|alter|insert|update|delete|select|union)\\b)"
+        action: block
+        status_code: 403
+
+  - name: cmdi-basic
+    rules:
+      - id: cmdi-metachar
+        description: command injection metacharacters / command substitution
+        severity: critical
+        any_of:
+          - target: query
+            regex: '(?:[;|`]|\$\(|&&|\|\||\b(?:wget|curl|nc|ncat|bash|sh|python|perl|ruby)\b\s+)'
+          - target: body_text
+            regex: '(?:[;|`]|\$\(|&&|\|\||\b(?:wget|curl|nc|ncat|bash|sh|python|perl|ruby)\b\s+)'
+          - target: body_json_values
+            regex: '(?:[;|`]|\$\(|&&|\|\||\b(?:wget|curl|nc|ncat|bash|sh|python|perl|ruby)\b\s+)'
+        action: block
+        status_code: 403
 
   - name: traversal-basic
     rules:
-      - id: traversal-dotdot
-        description: relative traversal in the normalized URI
-        target: uri_normalized
-        pattern: '(?:\.\./|\.\.%2f|%2e%2e%2f|%252e%252e)'
+      - id: traversal-path
+        description: path traversal / sensitive path probing (raw+decoded+normalized)
+        severity: high
+        any_of:
+          - target: uri_raw
+            regex: '(?i)(?:\.\./|\.\.\\|%2e%2e|%252e%252e|%c0%ae|%2f\.\.)'
+          - target: uri_decoded
+            regex: '(?i)(?:\.\./|\.\.\\|/etc/passwd|/proc/self|\\windows\\|/windows/system32)'
+          - target: uri_normalized
+            regex: '(?i)(?:/etc/passwd|/proc/self|/windows/system32|\.git/|\.env$|/\.ssh/)'
+          - target: query
+            regex: '(?i)(?:\.\./|\.\.\\|%2e%2e|%252e%252e|/etc/passwd)'
+          - target: body_text
+            regex: '(?i)(?:\.\./|\.\.\\|%2e%2e|%252e%252e|/etc/passwd)'
+          - target: body_json_values
+            regex: '(?i)(?:\.\./|\.\.\\|%2e%2e|%252e%252e|/etc/passwd)'
+        action: block
+        status_code: 403
+
+  - name: xss-basic
+    rules:
+      - id: xss-markup
+        description: common reflected/stored XSS markup indicators
+        severity: medium
+        any_of:
+          - target: query
+            regex: '(?i)(?:<\s*script\b|javascript:|onerror\s*=|onload\s*=|<\s*svg\b|<\s*img\b[^>]+on\w+\s*=)'
+          - target: body_text
+            regex: '(?i)(?:<\s*script\b|javascript:|onerror\s*=|onload\s*=|<\s*svg\b|<\s*img\b[^>]+on\w+\s*=)'
+          - target: body_json_values
+            regex: '(?i)(?:<\s*script\b|javascript:|onerror\s*=|onload\s*=|<\s*svg\b|<\s*img\b[^>]+on\w+\s*=)'
         action: block
         status_code: 403
 
   - name: noisy-probes
     rules:
       - id: probe-admin-paths
-        description: well-known admin / dotfile probes — log only
+        description: well-known admin / dotfile probes (log only)
         target: uri_normalized
-        pattern: '(?i)^/(?:wp-admin|wp-login|phpmyadmin|\.env|\.git\b|actuator\b)'
+        pattern: '(?i)^/(?:wp-admin|wp-login|phpmyadmin|\.env\b|\.git\b|actuator\b)'
         action: log
 
-# ---------------------------------------------------------------------------
-# Routes: deterministic match on normalized Host + longest path prefix.
-# Per-route overrides: mode, rate_limit, max_body_bytes, policies.
-# ---------------------------------------------------------------------------
 routes:
   - host: app.example.com
     path_prefix: /
-    policies: [sqli-basic, traversal-basic, noisy-probes]
+    policies: [sqli-basic, cmdi-basic, traversal-basic, xss-basic, noisy-probes]
     max_body_bytes: 1048576
     rate_limit:
       requests_per_second: 100
@@ -121,10 +160,7 @@ routes:
   - host: "*.example.com"
     path_prefix: /api
     mode: monitor
-    policies: [sqli-basic]
+    policies: [sqli-basic, cmdi-basic, traversal-basic, xss-basic]
     upstreams:
-      - url: https://origin-1.example.internal
-        weight: 3
-        tls_server_name: origin-1.internal
-      - url: http://10.0.0.5:8080
+      - url: http://127.0.0.1:3000
         weight: 1
