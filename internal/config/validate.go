@@ -114,36 +114,113 @@ func (v *validator) validateServer(s *ServerConfig) {
 	if s.HTTPSListen != "" {
 		validateListenAddr(v, "server.https_listen", s.HTTPSListen)
 	}
+	if s.AdminListen != "" {
+		validateListenAddr(v, "server.admin_listen", s.AdminListen)
+	}
 
-	certSet := s.TLSCertFile != ""
-	keySet := s.TLSKeyFile != ""
+	// Resolve TLS mode (explicit or inferred from legacy fields).
+	mode := strings.ToLower(strings.TrimSpace(s.TLS.Mode))
+	switch mode {
+	case "", "disabled", "manual", "acme":
+	default:
+		v.addf("server.tls.mode: %q is not valid (want disabled, manual, or acme)", s.TLS.Mode)
+	}
+
+	// Merge legacy + new TLS fields.
+	certFile := s.TLS.CertFile
+	keyFile := s.TLS.KeyFile
+	if certFile == "" {
+		certFile = s.TLSCertFile
+	}
+	if keyFile == "" {
+		keyFile = s.TLSKeyFile
+	}
+	if certFile != "" && s.TLS.CertFile != "" && s.TLSCertFile != "" && certFile != s.TLSCertFile {
+		v.addf("server.tls.cert_file conflicts with server.tls_cert_file")
+	}
+	if keyFile != "" && s.TLS.KeyFile != "" && s.TLSKeyFile != "" && keyFile != s.TLSKeyFile {
+		v.addf("server.tls.key_file conflicts with server.tls_key_file")
+	}
+	certSet := certFile != ""
+	keySet := keyFile != ""
 	if certSet && !keySet {
-		v.addf("server.tls_cert_file: set but server.tls_key_file is missing")
+		v.addf("server.tls: cert_file set but key_file is missing")
 	}
 	if keySet && !certSet {
-		v.addf("server.tls_key_file: set but server.tls_cert_file is missing")
+		v.addf("server.tls: key_file set but cert_file is missing")
 	}
 
-	acmeEnabled := s.ACME != nil && s.ACME.Enabled
-	if s.ACME != nil {
-		if acmeEnabled {
-			if certSet || keySet {
-				v.addf("server.acme: cannot combine ACME with manual server.tls_cert_file/server.tls_key_file")
+	acmeCfg := s.TLS.ACME
+	legacyACME := s.ACME
+	acmeEnabled := (acmeCfg != nil && acmeCfg.Enabled) || (legacyACME != nil && legacyACME.Enabled)
+	if acmeCfg != nil && acmeCfg.Enabled && legacyACME != nil && legacyACME.Enabled {
+		// both enabled is redundant but not ambiguous; prefer new
+	}
+	if acmeCfg != nil {
+		if acmeCfg.Enabled {
+			if !strings.Contains(acmeCfg.Email, "@") {
+				v.addf("server.tls.acme.email: required and must look like an email address when ACME is enabled")
 			}
-			if !strings.Contains(s.ACME.Email, "@") {
+		} else if acmeCfg.Email != "" || acmeCfg.CacheDir != "" {
+			v.addf("server.tls.acme: email and cache_dir must be empty when enabled is false")
+		}
+	}
+	if legacyACME != nil {
+		if legacyACME.Enabled {
+			if !strings.Contains(legacyACME.Email, "@") {
 				v.addf("server.acme.email: required and must look like an email address when ACME is enabled")
 			}
-		} else if s.ACME.Email != "" || s.ACME.CacheDir != "" {
+		} else if legacyACME.Email != "" || legacyACME.CacheDir != "" {
 			v.addf("server.acme: email and cache_dir must be empty when enabled is false")
 		}
 	}
-
-	tlsConfigured := (certSet && keySet) || acmeEnabled
-	if s.HTTPSListen != "" && !tlsConfigured {
-		v.addf("server.https_listen: set but no certificate source is configured (manual tls_cert_file+tls_key_file, or acme.enabled)")
+	if acmeEnabled && certSet {
+		v.addf("server.tls: cannot combine ACME with manual cert/key")
 	}
-	if s.RedirectHTTPToHTTPS && !(s.HTTPSListen != "" && tlsConfigured) {
-		v.addf("server.redirect_http_to_https: requires full HTTPS termination (server.https_listen plus tls_cert_file+tls_key_file or acme.enabled)")
+
+	if mode == "" {
+		if acmeEnabled {
+			mode = "acme"
+		} else if certSet {
+			mode = "manual"
+		} else {
+			mode = "disabled"
+		}
+	}
+
+	switch mode {
+	case "disabled":
+		if s.HTTPSListen != "" {
+			v.addf("server.tls.mode is disabled but server.https_listen is set (use disabled mode behind an external TLS terminator, or configure TLS)")
+		}
+		if s.RedirectHTTPToHTTPS {
+			v.addf("server.redirect_http_to_https requires TLS termination (tls.mode manual/acme and https_listen)")
+		}
+		if certSet || acmeEnabled {
+			v.addf("server.tls: certificate material provided but tls.mode is disabled")
+		}
+	case "manual":
+		if !certSet || !keySet {
+			v.addf("server.tls.mode manual requires cert_file and key_file")
+		}
+		if s.HTTPSListen == "" {
+			v.addf("server.tls.mode manual requires server.https_listen")
+		}
+		if s.RedirectHTTPToHTTPS && s.HTTPSListen == "" {
+			v.addf("server.redirect_http_to_https requires server.https_listen")
+		}
+	case "acme":
+		if !acmeEnabled {
+			v.addf("server.tls.mode acme requires server.tls.acme.enabled (or legacy server.acme.enabled)")
+		}
+		if s.HTTPSListen == "" {
+			v.addf("server.tls.mode acme requires server.https_listen")
+		}
+	}
+
+	// Redirect requires an HTTPS listener to point at.
+	if s.RedirectHTTPToHTTPS && s.HTTPSListen == "" {
+		v.addf("server.redirect_http_to_https requires server.https_listen")
 	}
 }
 

@@ -104,17 +104,17 @@ func TestServerValidation(t *testing.T) {
 		{
 			name:   "redirect without TLS termination",
 			fields: "  http_listen: \":80\"\n  redirect_http_to_https: true\n",
-			wants:  []string{"redirect_http_to_https", "requires full HTTPS termination"},
+			wants:  []string{"redirect_http_to_https", "requires TLS termination"},
 		},
 		{
 			name:   "https_listen without certificate source",
 			fields: "  http_listen: \":80\"\n  https_listen: \":443\"\n",
-			wants:  []string{"certificate source"},
+			wants:  []string{"https_listen", "disabled"},
 		},
 		{
 			name:   "cert without key",
 			fields: "  http_listen: \":80\"\n  https_listen: \":443\"\n  tls_cert_file: /etc/waf/cert.pem\n",
-			wants:  []string{"tls_key_file is missing", "certificate source"},
+			wants:  []string{"key_file is missing"},
 		},
 		{
 			name:   "ACME combined with manual certs",
@@ -140,6 +140,16 @@ func TestServerValidation(t *testing.T) {
 			name:   "bad listen address",
 			fields: "  http_listen: \"8080\"\n",
 			wants:  []string{"listen address"},
+		},
+		{
+			name:   "tls mode disabled rejects https listen",
+			fields: "  http_listen: \":80\"\n  https_listen: \":443\"\n  tls:\n    mode: disabled\n",
+			wants:  []string{"disabled", "https_listen"},
+		},
+		{
+			name:   "tls mode invalid",
+			fields: "  http_listen: \":80\"\n  tls:\n    mode: bogon\n",
+			wants:  []string{"tls.mode"},
 		},
 		{
 			name:   "port out of range",

@@ -117,11 +117,31 @@ type ServerConfig struct {
 	// configured.
 	RedirectHTTPToHTTPS bool `yaml:"redirect_http_to_https,omitempty"`
 
+	// AdminListen binds /healthz, /readyz, /metrics on a separate internal
+	// listener (recommended). When empty, these endpoints are not exposed
+	// on the public data-plane listener.
+	AdminListen string `yaml:"admin_listen,omitempty"`
+
+	// TLS configures direct TLS termination mode.
+	// mode: disabled|manual|acme (empty => inferred from legacy fields).
+	TLS TLSConfig `yaml:"tls,omitempty"`
+
 	// TLSCertFile and TLSKeyFile are manual PEM material; both or neither,
-	// and mutually exclusive with ACME.
+	// and mutually exclusive with ACME. Legacy/compat fields; prefer server.tls.
 	TLSCertFile string      `yaml:"tls_cert_file,omitempty"`
 	TLSKeyFile  string      `yaml:"tls_key_file,omitempty"`
 	ACME        *ACMEConfig `yaml:"acme,omitempty"`
+}
+
+// TLSConfig controls direct TLS termination.
+type TLSConfig struct {
+	// Mode: disabled, manual, or acme. Empty means infer from legacy fields.
+	Mode string `yaml:"mode,omitempty"`
+	// CertFile/KeyFile for manual mode.
+	CertFile string `yaml:"cert_file,omitempty"`
+	KeyFile  string `yaml:"key_file,omitempty"`
+	// ACME settings for acme mode.
+	ACME *ACMEConfig `yaml:"acme,omitempty"`
 }
 
 // ACMEConfig enables automatic certificate issuance per host (wired in

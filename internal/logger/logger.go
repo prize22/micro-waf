@@ -13,16 +13,16 @@ import (
 // Event is one structured log record.
 type Event struct {
 	Time           string   `json:"time"`
-	RequestID      string   `json:"request_id"`
+	RequestID      string   `json:"request_id,omitempty"`
 	RouteID        string   `json:"route_id,omitempty"`
-	Method         string   `json:"method"`
-	Host           string   `json:"host"`
-	Path           string   `json:"path"`
+	Method         string   `json:"method,omitempty"`
+	Host           string   `json:"host,omitempty"`
+	Path           string   `json:"path,omitempty"`
 	ClientIP       string   `json:"client_ip,omitempty"`
 	Action         string   `json:"action"`
 	Mode           string   `json:"mode,omitempty"`
 	StatusCode     int      `json:"status_code"`
-	LatencyMS      int64    `json:"latency_ms"`
+	LatencyMS      int64    `json:"latency_ms,omitempty"`
 	MatchedRuleID  string   `json:"matched_rule_id,omitempty"`
 	MatchedPolicy  string   `json:"matched_policy,omitempty"`
 	Severity       string   `json:"severity,omitempty"`
@@ -36,8 +36,10 @@ type Event struct {
 
 // Logger writes JSON lines.
 type Logger struct {
-	mu  sync.Mutex
-	out io.Writer
+	mu       sync.Mutex
+	out      io.Writer
+	file     *os.File
+	filePath string
 }
 
 // New creates a logger writing to stdout.
@@ -51,8 +53,7 @@ func NewWithWriter(w io.Writer) *Logger {
 }
 
 // NewWithFile creates a logger that writes to stdout and an optional file.
-// The caller is responsible for closing the file if needed; for Stage 3 we
-// keep it simple and return the logger.
+// The caller is responsible for closing the file if needed.
 func NewWithFile(path string) (*Logger, *os.File, error) {
 	if path == "" {
 		return New(), nil, nil
@@ -61,7 +62,40 @@ func NewWithFile(path string) (*Logger, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Logger{out: io.MultiWriter(os.Stdout, f)}, f, nil
+	return &Logger{out: io.MultiWriter(os.Stdout, f), file: f, filePath: path}, f, nil
+}
+
+// Reopen reopens the log file (for logrotate/SIGHUP). It is safe if no file is configured.
+func (l *Logger) Reopen() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.filePath == "" {
+		return nil
+	}
+	f, err := os.OpenFile(l.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	old := l.file
+	l.file = f
+	l.out = io.MultiWriter(os.Stdout, f)
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+// Close closes the underlying file if any.
+func (l *Logger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return nil
+	}
+	err := l.file.Close()
+	l.file = nil
+	l.out = os.Stdout
+	return err
 }
 
 // Log writes an event as a JSON line.
@@ -71,7 +105,6 @@ func (l *Logger) Log(e Event) {
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
-		// fallback: minimal line
 		b = []byte(`{"time":"` + e.Time + `","error":"log_marshal_failed"}`)
 	}
 	l.mu.Lock()
@@ -102,7 +135,6 @@ func RedactHeaders(h http.Header) map[string]string {
 			out[k] = "[REDACTED]"
 			continue
 		}
-		// do not log cookie-like huge values; join small values
 		v := strings.Join(vals, ",")
 		if len(v) > 512 {
 			v = v[:512] + "…"

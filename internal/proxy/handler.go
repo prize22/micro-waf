@@ -37,10 +37,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	rt.serveHTTP(w, r)
+	if h.manager.metrics != nil {
+		h.manager.metrics.IncRequests()
+	}
+	rt.serveHTTP(w, r, h.manager)
 }
 
-func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manager) {
 	start := time.Now()
 	reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 	if !isSafeRequestID(reqID) {
@@ -120,6 +123,9 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				Action: "rate_limited", Mode: mode, StatusCode: http.StatusTooManyRequests,
 				LatencyMS: time.Since(start).Milliseconds(),
 			})
+			if mgr != nil && mgr.metrics != nil {
+				mgr.metrics.IncRateLimited()
+			}
 			w.Header().Set("Retry-After", "1")
 			writeJSON(w, http.StatusTooManyRequests, `{"error":"rate_limited"}`)
 			return
@@ -150,10 +156,16 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if mode == config.ModeMonitor {
 			ev.Action = "monitor_" + action
 			rt.log.Log(ev)
+			if mgr != nil && mgr.metrics != nil {
+				mgr.metrics.IncMonitor()
+			}
 			// fall through to proxy
 		} else {
 			ev.Action = action
 			rt.log.Log(ev)
+			if mgr != nil && mgr.metrics != nil {
+				mgr.metrics.IncBlocked()
+			}
 			writeJSON(w, status, `{"error":"blocked","request_id":"`+reqID+`"}`)
 			return
 		}
@@ -192,6 +204,11 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Capture status via wrapper.
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	up.proxy.ServeHTTP(rec, r)
+	if rec.status >= 502 && rec.status <= 504 {
+		if mgr != nil && mgr.metrics != nil {
+			mgr.metrics.IncUpstreamError()
+		}
+	}
 
 	rt.log.Log(logger.Event{
 		Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID,

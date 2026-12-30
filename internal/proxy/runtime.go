@@ -15,6 +15,7 @@ import (
 
 	"github.com/prize22/micro-waf/internal/config"
 	"github.com/prize22/micro-waf/internal/logger"
+	"github.com/prize22/micro-waf/internal/metrics"
 	"github.com/prize22/micro-waf/internal/normalize"
 	"github.com/prize22/micro-waf/internal/ratelimit"
 	"github.com/prize22/micro-waf/internal/router"
@@ -30,6 +31,7 @@ type Runtime struct {
 	log     *logger.Logger
 	routes  []*routeRuntime
 	byKey   map[string]*routeRuntime
+	metrics *metrics.Metrics
 }
 
 type routeRuntime struct {
@@ -55,6 +57,7 @@ type Manager struct {
 	active     atomic.Pointer[Runtime]
 	configPath string
 	log        *logger.Logger
+	metrics    *metrics.Metrics
 }
 
 // NewManager builds the initial runtime from configPath.
@@ -62,8 +65,8 @@ func NewManager(configPath string, lg *logger.Logger) (*Manager, error) {
 	if lg == nil {
 		lg = logger.New()
 	}
-	m := &Manager{configPath: configPath, log: lg}
-	rt, err := BuildRuntime(configPath, lg)
+	m := &Manager{configPath: configPath, log: lg, metrics: metrics.New()}
+	rt, err := m.build()
 	if err != nil {
 		return nil, err
 	}
@@ -71,16 +74,34 @@ func NewManager(configPath string, lg *logger.Logger) (*Manager, error) {
 	return m, nil
 }
 
+func (m *Manager) build() (*Runtime, error) {
+	rt, err := BuildRuntime(m.configPath, m.log)
+	if err != nil {
+		return nil, err
+	}
+	rt.metrics = m.metrics
+	return rt, nil
+}
+
 // Active returns the current runtime.
 func (m *Manager) Active() *Runtime { return m.active.Load() }
 
+// Metrics returns the manager metrics.
+func (m *Manager) Metrics() *metrics.Metrics { return m.metrics }
+
 // Reload validates and swaps config atomically. On failure the old runtime stays active.
 func (m *Manager) Reload() error {
-	rt, err := BuildRuntime(m.configPath, m.log)
+	rt, err := m.build()
 	if err != nil {
+		if m.metrics != nil {
+			m.metrics.IncReloadFailure()
+		}
 		return err
 	}
 	m.active.Store(rt)
+	if m.metrics != nil {
+		m.metrics.IncReloadSuccess()
+	}
 	return nil
 }
 
