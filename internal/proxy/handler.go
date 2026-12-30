@@ -89,6 +89,25 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 	routeID := rr.id
 	mode := rr.mode
 
+	// Rate limiting (per route, before body reads / expensive inspection).
+	if rr.limiter != nil {
+		key := rr.limiter.Key(r.Header, clientIP)
+		if !rr.limiter.Allow(key) {
+			rt.log.Log(logger.Event{
+				Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID,
+				Method: r.Method, Host: host, Path: path, ClientIP: clientIP,
+				Action: "rate_limited", Mode: mode, StatusCode: http.StatusTooManyRequests,
+				LatencyMS: time.Since(start).Milliseconds(),
+			})
+			if mgr != nil && mgr.metrics != nil {
+				mgr.metrics.IncRateLimited()
+			}
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, `{"error":"rate_limited"}`)
+			return
+		}
+	}
+
 	// Reject compressed request bodies: we cannot safely inspect compressed payloads
 	// without bounded decompression. Fail closed with a clear status.
 	if ce := strings.TrimSpace(strings.ToLower(r.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
@@ -126,25 +145,6 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		r.ContentLength = int64(len(bodyBytes))
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bodyBytes)), nil }
-	}
-
-	// Rate limiting (per route, before proxy/WAF-heavy work).
-	if rr.limiter != nil {
-		key := rr.limiter.Key(r.Header, clientIP)
-		if !rr.limiter.Allow(key) {
-			rt.log.Log(logger.Event{
-				Time: time.Now().UTC().Format(time.RFC3339Nano), RequestID: reqID, RouteID: routeID,
-				Method: r.Method, Host: host, Path: path, ClientIP: clientIP,
-				Action: "rate_limited", Mode: mode, StatusCode: http.StatusTooManyRequests,
-				LatencyMS: time.Since(start).Milliseconds(),
-			})
-			if mgr != nil && mgr.metrics != nil {
-				mgr.metrics.IncRateLimited()
-			}
-			w.Header().Set("Retry-After", "1")
-			writeJSON(w, http.StatusTooManyRequests, `{"error":"rate_limited"}`)
-			return
-		}
 	}
 
 	// Evaluate WAF rules.
@@ -254,12 +254,13 @@ func (rt *Runtime) serveHTTP(w http.ResponseWriter, r *http.Request, mgr *Manage
 
 func (rt *Runtime) evaluate(routeID string, rr *routeRuntime, r *http.Request, clientIP string, bodyBytes []byte) (string, *rules.MatchResult, rules.Normalized) {
 	req := rules.Request{
-		Method:   r.Method,
-		Host:     r.Host,
-		Path:     r.URL.Path,
-		RawQuery: r.URL.RawQuery,
-		Headers:  r.Header,
-		ClientIP: clientIP,
+		Method:      r.Method,
+		Host:        r.Host,
+		Path:        r.URL.Path,
+		RawQuery:    r.URL.RawQuery,
+		Headers:     r.Header,
+		ClientIP:    clientIP,
+		ContentType: r.Header.Get("Content-Type"),
 	}
 	if len(bodyBytes) > 0 {
 		req.BodyText = string(bodyBytes)

@@ -105,19 +105,38 @@ policies:
         severity: high
         any_of:
           - target: query
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
           - target: body_text
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
           - target: body_json_values
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
           - target: header
             header: Cookie
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
           - target: header
             header: User-Agent
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
           - target: uri_decoded
-            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\s*\(|\bwaitfor\s+delay\b'
+            regex: '(?i)\b(?:sleep|benchmark|pg_sleep)\(|\bwaitfor\s+delay\b'
+        action: block
+        status_code: 403
+
+      - id: sqli-common-patterns
+        description: common SQLi patterns (LIKE/ORDER BY/comment-pipe) - structural
+        severity: high
+        any_of:
+          - target: query
+            regex: "(?i)(?:\\b(?:or|and)\\b\\s+\\d+\\s+like\\s+\\d+\\b|\\border\\s+by\\s+\\d+\\b|['\\\"][^'\\\"]*['\\\"]\\s*--|\\|\\s*(?:id|whoami|cat|ls|uname)\\b)"
+          - target: body_text
+            regex: "(?i)(?:\\b(?:or|and)\\b\\s+\\d+\\s+like\\s+\\d+\\b|\\border\\s+by\\s+\\d+\\b|['\\\"][^'\\\"]*['\\\"]\\s*--|\\|\\s*(?:id|whoami|cat|ls|uname)\\b)"
+          - target: body_json_values
+            regex: "(?i)(?:\\b(?:or|and)\\b\\s+\\d+\\s+like\\s+\\d+\\b|\\border\\s+by\\s+\\d+\\b|['\\\"][^'\\\"]*['\\\"]\\s*--|\\|\\s*(?:id|whoami|cat|ls|uname)\\b)"
+          - target: header
+            header: Cookie
+            regex: "(?i)(?:\\b(?:or|and)\\b\\s+\\d+\\s+like\\s+\\d+\\b|\\border\\s+by\\s+\\d+\\b|['\\\"]\\s*--|[A-Za-z0-9_]+'\\s*--)"
+          - target: header
+            header: User-Agent
+            regex: "(?i)(?:\\b(?:or|and)\\b\\s+\\d+\\s+like\\s+\\d+\\b|\\border\\s+by\\s+\\d+\\b|['\\\"]\\s*--|[A-Za-z0-9_]+'\\s*--)"
         action: block
         status_code: 403
 
@@ -128,17 +147,17 @@ policies:
         severity: critical
         any_of:
           - target: query
-            regex: '(?:`|\$\(|&&|\|\||;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://)'
+            regex: '(?:`[^`]*(?:cat|ls|id|whoami|curl|wget|bash|sh|rm|nc)\b[^`]*`|\$\(\s*(?:/|cat|ls|id|whoami|curl|wget|bash|sh|rm|nc|echo|printf)\b|;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://|&&\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\|\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\s*(?:id|whoami|cat|ls|uname|bash|sh)\b)'
           - target: body_text
-            regex: '(?:`|\$\(|&&|\|\||;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://)'
+            regex: '(?:`[^`]*(?:cat|ls|id|whoami|curl|wget|bash|sh|rm|nc)\b[^`]*`|\$\(\s*(?:/|cat|ls|id|whoami|curl|wget|bash|sh|rm|nc|echo|printf)\b|;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://|&&\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\|\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\s*(?:id|whoami|cat|ls|uname|bash|sh)\b)'
           - target: body_json_values
-            regex: '(?:`|\$\(|&&|\|\||;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://)'
+            regex: '(?:`[^`]*(?:cat|ls|id|whoami|curl|wget|bash|sh|rm|nc)\b[^`]*`|\$\(\s*(?:/|cat|ls|id|whoami|curl|wget|bash|sh|rm|nc|echo|printf)\b|;\s*(?:cat|ls|id|whoami|wget|curl|nc|ncat|bash|sh|rm|chmod|chown|dd|mkfifo)\b|\b(?:wget|curl)\s+https?://|&&\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\|\s*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|rm)\b|\|\s*(?:id|whoami|cat|ls|uname|bash|sh)\b)'
           - target: header
             header: Cookie
-            regex: '(?:`|\$\(|&&|\|\|)'
+            regex: '(?:`[^`]*(?:cat|ls|id|whoami|curl|wget|bash|sh|rm|nc)\b[^`]*`|\$\(\s*(?:/|cat|ls|id|whoami|curl|wget|bash|sh|rm|nc|echo|printf)\b)'
           - target: header
             header: User-Agent
-            regex: '(?:`|\$\(|&&|\|\|)'
+            regex: '(?:`[^`]*(?:cat|ls|id|whoami|curl|wget|bash|sh|rm|nc)\b[^`]*`|\$\(\s*(?:/|cat|ls|id|whoami|curl|wget|bash|sh|rm|nc|echo|printf)\b)'
         action: block
         status_code: 403
 
@@ -155,11 +174,11 @@ policies:
           - target: uri_normalized
             regex: '(?i)(?:/etc/passwd|/proc/self|/windows/system32|/\.git(?:/|$)|/\.env$|/\.ssh/)'
           - target: query
-            regex: '(?i)(?:%2e%2e|%252e|(?:\.\./|\.\.\\).*(?:etc/passwd|proc/self|windows|\.env|\.git|\.ssh)|(?:etc/passwd|/proc/self))'
+            regex: '(?i)(?:%2e%2e%2f|%2e%2e%5c|%252e%252e|(?:\.\./|\.\.\\\\).*(?:etc/passwd|proc/self|windows/system32|boot\.ini))'
           - target: body_text
-            regex: '(?i)(?:%2e%2e|%252e|(?:\.\./|\.\.\\).*(?:etc/passwd|proc/self|windows|\.env|\.git|\.ssh)|(?:etc/passwd|/proc/self))'
+            regex: '(?i)(?:%2e%2e%2f|%2e%2e%5c|%252e%252e|(?:\.\./|\.\.\\\\).*(?:etc/passwd|proc/self|windows/system32|boot\.ini))'
           - target: body_json_values
-            regex: '(?i)(?:%2e%2e|%252e|(?:\.\./|\.\.\\).*(?:etc/passwd|proc/self|windows|\.env|\.git|\.ssh)|(?:etc/passwd|/proc/self))'
+            regex: '(?i)(?:%2e%2e%2f|%2e%2e%5c|%252e%252e|(?:\.\./|\.\.\\\\).*(?:etc/passwd|proc/self|windows/system32|boot\.ini))'
         action: block
         status_code: 403
 
@@ -191,16 +210,31 @@ policies:
         severity: high
         any_of:
           - target: query
-            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2)'
+            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|metadata\.google\.internal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2|localhost(?:[:/]|$)|127\.0\.0\.1|0\.0\.0\.0|\[::1\])'
           - target: body_text
-            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2)'
+            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|metadata\.google\.internal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2|localhost(?:[:/]|$)|127\.0\.0\.1|0\.0\.0\.0|\[::1\])'
           - target: body_json_values
-            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2)'
+            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|metadata\.google\.internal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2|localhost(?:[:/]|$)|127\.0\.0\.1|0\.0\.0\.0|\[::1\])'
           - target: uri_decoded
-            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2)'
+            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|metadata\.google\.internal|100\.100\.100\.200|fd00:ec2::254|\[?::ffff:169\.254\.169\.254\]?|169\.254\.170\.2)'
           - target: header
             header: Host
-            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal)'
+            regex: '(?i)(?:169\.254\.169\.254|metadata\.googleinternal|metadata\.google\.internal)'
+        action: block
+        status_code: 403
+
+      - id: ssrf-dangerous-scheme
+        description: dangerous URI schemes / JNDI indicators
+        severity: high
+        any_of:
+          - target: query
+            regex: '(?i)(?:\b(?:file|gopher|dict|php|jar|netdoc|expect)://|\$\{jndi:)'
+          - target: body_text
+            regex: '(?i)(?:\b(?:file|gopher|dict|php|jar|netdoc|expect)://|\$\{jndi:)'
+          - target: body_json_values
+            regex: '(?i)(?:\b(?:file|gopher|dict|php|jar|netdoc|expect)://|\$\{jndi:)'
+          - target: uri_decoded
+            regex: '(?i)(?:\b(?:file|gopher|dict|php|jar|netdoc|expect)://|\$\{jndi:)'
         action: block
         status_code: 403
 

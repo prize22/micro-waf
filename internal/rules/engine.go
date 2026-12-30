@@ -11,14 +11,15 @@ import (
 // Request is the original request metadata evaluated by the engine.
 // The engine never mutates it; normalized views are derived internally.
 type Request struct {
-	Method   string
-	Host     string              // host or host:port
-	Path     string              // raw path as received
-	RawQuery string              // raw query string (without leading '?')
-	Headers  map[string][]string // original header map
-	BodyText string              // decoded body text (may be empty)
-	BodyJSON []byte              // raw JSON body (may be nil)
-	ClientIP string              // client IP string (may be empty)
+	Method      string
+	Host        string              // host or host:port
+	Path        string              // raw path as received
+	RawQuery    string              // raw query string (without leading '?')
+	Headers     map[string][]string // original header map
+	BodyText    string              // decoded body text (may be empty)
+	BodyJSON    []byte              // raw JSON body (may be nil)
+	ClientIP    string              // client IP string (may be empty)
+	ContentType string              // request content type (for body decoding)
 }
 
 // Normalized holds derived views used for matching. It is safe to log
@@ -89,8 +90,15 @@ func (e *Engine) Normalize(req Request) Normalized {
 	n.QueryFlags = qFlags
 
 	// Body text: normalize control chars/whitespace for matching but also
-	// provide a decoded view.
-	btDec, btFlags, _ := normalize.DecodeIterative(req.BodyText, e.limits.MaxDecodeRounds)
+	// provide a decoded view. Form-encoded bodies decode '+' as space.
+	btDec := req.BodyText
+	var btFlags normalize.Flags
+	ct := strings.ToLower(req.ContentType)
+	if strings.Contains(ct, "application/x-www-form-urlencoded") || ct == "" && looksFormEncoded(req.BodyText) {
+		btDec, btFlags, _ = normalize.DecodeQueryIterative(req.BodyText, e.limits.MaxDecodeRounds)
+	} else {
+		btDec, btFlags, _ = normalize.DecodeIterative(req.BodyText, e.limits.MaxDecodeRounds)
+	}
 	// Also collapse control chars for matching stability.
 	btNorm := normalize.NormalizeText(btDec)
 	n.BodyText = btNorm.Normalized
@@ -504,6 +512,20 @@ func normalizeClientIP(s string) string {
 		return strings.TrimSpace(s)
 	}
 	return ip.String()
+}
+
+func looksFormEncoded(s string) bool {
+	if s == "" {
+		return false
+	}
+	st := strings.TrimSpace(s)
+	if st == "" {
+		return false
+	}
+	if st[0] == '{' || st[0] == '[' || st[0] == '<' {
+		return false
+	}
+	return strings.Contains(s, "=") && !strings.ContainsAny(st, "\n\r")
 }
 
 func aggregateFlags(flags ...normalize.Flags) []string {
