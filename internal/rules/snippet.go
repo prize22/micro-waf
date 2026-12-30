@@ -20,10 +20,11 @@ type Finding struct {
 }
 
 var classPatterns = map[string]string{
-	"sqli":      `(?i)(?:\bunion\b[\s/*+]+\bselect\b|\b(?:or|and)\b[\s/*+]+(?:\d+=\d+|'[^']*'='[^']*'))`,
-	"xss":       `(?i)(?:<\s*script\b|javascript:|onerror\s*=|onload\s*=)`,
-	"cmdi":      "(?:[;|`]|\\$\\(|&&|\\|\\|)",
-	"traversal": `(?i)(?:\.\./|%2e%2e|/etc/passwd)`,
+	// Covers UNION SELECT, UNION ALL SELECT, and comment/whitespace evasions.
+	"sqli":      `(?i)(?:\bunion\b[\s/*+]+(?:all|distinct|select)\b[\s/*+]{0,40}\bselect\b|\bunion\b[\s/*+]+\bselect\b|\b(?:or|and)\b[\s/*+]+(?:'?[A-Za-z0-9_]+'?\s*=\s*'?[\w"]+'?|\d+\s*=\s*\d+|true\b)|--|#|/\*|\*/|;\s*(?:drop|alter|insert|update|delete|select|union)\b)`,
+	"xss":       `(?i)(?:<\s*script\b|javascript:|onerror\s*=|onload\s*=|<\s*svg\b[^>]*\bon\w+\s*=)`,
+	"cmdi":      "(?:[;|`]|\\$\\(|&&|\\|\\||\\b(?:wget|curl|nc|ncat|bash|sh)\\b\\s+)",
+	"traversal": `(?i)(?:\.\./|\.\.\\|%2e%2e|%252e|/etc/passwd|/proc/self)`,
 }
 
 // RenderSnippet renders findings as a scoped YAML policy/rule snippet.
@@ -98,17 +99,17 @@ func RenderSnippet(findings []Finding) (string, error) {
 
 		pattern := classPatterns[k.class]
 		if pattern == "" {
-			pattern = `(?i)(?:<\s*script\b|\bunion\b\s+\bselect\b|\$\(|\.\./)`
+			pattern = `(?i)(?:<\s*script\b|\bunion\b[\s/*+]+\bselect\b|\$\(|\.\./)`
 		}
-		// If params are known, scope to param=...<payload> on query/body_text to reduce false positives.
-		// We keep this as a starter pattern; operator should tighten.
 		paramPattern := pattern
 		if len(paramList) > 0 && (k.target == "query" || k.target == "body_text") {
 			quoted := make([]string, 0, len(paramList))
 			for _, p := range paramList {
 				quoted = append(quoted, regexp.QuoteMeta(p))
 			}
-			paramPattern = fmt.Sprintf("(?i)(?:^|[&\\s])(?:%s)=.*(?:%s)", strings.Join(quoted, "|"), trimRegexPrefix(pattern))
+			// Scope to the named parameter's value only (up to & / newline / end), not
+			// "param exists somewhere and payload appears elsewhere".
+			paramPattern = fmt.Sprintf("(?i)(?:^|[&\\r\\n])(?:%s)=[^&\\r\\n]*(?:%s)", strings.Join(quoted, "|"), trimRegexPrefix(pattern))
 		}
 
 		id := fmt.Sprintf("snippet-%s-%d", sanitizeID(k.class), idx+1)
@@ -117,10 +118,10 @@ func RenderSnippet(findings []Finding) (string, error) {
 		b.WriteString("        severity: high\n")
 		b.WriteString("        all_of:\n")
 		b.WriteString("          - target: uri_normalized\n")
-		b.WriteString(fmt.Sprintf("            pattern: '^%s(?:$|[/?#])'\n", regexp.QuoteMeta(k.route)))
+		b.WriteString(fmt.Sprintf("            pattern: %s\n", quoteYAML(routePrefixPattern(k.route))))
 		if k.method != "" {
 			b.WriteString("          - target: method\n")
-			b.WriteString(fmt.Sprintf("            exact: '%s'\n", k.method))
+			b.WriteString(fmt.Sprintf("            pattern: %s\n", quoteYAML("^"+regexp.QuoteMeta(k.method)+"$")))
 		}
 		b.WriteString(fmt.Sprintf("          - target: %s\n", k.target))
 		b.WriteString(fmt.Sprintf("            regex: %s\n", quoteYAML(paramPattern)))
@@ -131,6 +132,21 @@ func RenderSnippet(findings []Finding) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+func routePrefixPattern(route string) string {
+	route = strings.TrimSpace(route)
+	if route == "" || route == "/" {
+		return "^/"
+	}
+	if !strings.HasPrefix(route, "/") {
+		route = "/" + route
+	}
+	route = strings.TrimRight(route, "/")
+	if route == "" {
+		return "^/"
+	}
+	return "^" + regexp.QuoteMeta(route) + "(?:$|[/?#])"
 }
 
 func sanitizeID(s string) string {
@@ -147,6 +163,7 @@ func sanitizeID(s string) string {
 
 func trimRegexPrefix(p string) string {
 	p = strings.TrimPrefix(p, "(?i)")
+	p = strings.TrimSpace(p)
 	if strings.HasPrefix(p, "(?:") && strings.HasSuffix(p, ")") {
 		return p
 	}
