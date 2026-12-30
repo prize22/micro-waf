@@ -2,8 +2,11 @@
 set -euo pipefail
 # Virtual-patching demo: findings JSON -> -snippet-in rule -> WAF blocks exploit, allows benign.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+BIN="$TMP/waf"
+cleanup() { kill "${WPID:-}" "${BPID:-}" 2>/dev/null || true; rm -rf "$TMP"; }
+trap cleanup EXIT
 
 cat > "$TMP/backend.py" <<'PY'
 import http.server, json
@@ -14,11 +17,13 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a): pass
 http.server.ThreadingHTTPServer(('127.0.0.1',18090), H).serve_forever()
 PY
-python3 "$TMP/backend.py" &
-BPID=$!; trap 'kill $BPID 2>/dev/null || true; rm -rf "$TMP"' EXIT
+python3 "$TMP/backend.py" >/tmp/mw-demo-backend.log 2>&1 &
+BPID=$!
+
+go build -o "$BIN" ./cmd/waf
 
 # Generate snippet from findings
-go run ./cmd/waf -snippet-in docs/demo/findings.json > "$TMP/snippet.yaml"
+"$BIN" -snippet-in docs/demo/findings.json > "$TMP/snippet.yaml"
 
 # Build a runnable config with the generated rule
 cat > "$TMP/config.yaml" <<YAML
@@ -26,7 +31,7 @@ default_mode: enforce
 server:
   http_listen: ":18091"
 policies:
-$(sed '1,4d' "$TMP/snippet.yaml")
+$(sed '1,3d' "$TMP/snippet.yaml")
 routes:
   - host: app.example.com
     path_prefix: /
@@ -36,10 +41,9 @@ routes:
       - url: http://127.0.0.1:18090
 YAML
 
-go run ./cmd/waf -config "$TMP/config.yaml" >/dev/null
-go run ./cmd/waf -serve -config "$TMP/config.yaml" &
-WPID=$!; sleep 1
-trap 'kill $WPID $BPID 2>/dev/null || true; rm -rf "$TMP"' EXIT
+"$BIN" -serve -config "$TMP/config.yaml" >/tmp/mw-demo-waf.log 2>&1 &
+WPID=$!
+sleep 1
 
 echo "== exploit should be blocked =="
 code=$(curl -s -o /tmp/vp-body -w '%{http_code}' -H 'Host: app.example.com' "http://127.0.0.1:18091/search?q=1+UNION+ALL+SELECT+password+FROM+users")
