@@ -266,6 +266,98 @@ routes:
 	}
 }
 
+func TestSIGHUPSequence_ReopenFailureDoesNotDropRuntime(t *testing.T) {
+	// Simulates the SIGHUP handler sequence: reopen log (may fail) + reload.
+	// Neither failure may drop the active runtime or break serving.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "waf.yaml")
+	cfg := `
+server:
+  http_listen: ":8080"
+routes:
+  - host: app.example.com
+    path_prefix: /
+    upstreams:
+      - url: ` + upstream.URL + `
+`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(dir, "waf.log")
+	lg, _, err := logger.NewWithFile(logPath)
+	if err != nil {
+		t.Fatalf("NewWithFile: %v", err)
+	}
+
+	mgr, err := proxy.NewManager(cfgPath, lg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	h := proxy.NewHandler(mgr)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	doReq := func() int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/ok", nil)
+		req.Host = "app.example.com"
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := doReq(); code != 200 {
+		t.Fatalf("pre-sighup status=%d", code)
+	}
+
+	// Force reopen failure by replacing the log path with a directory (OpenFile fails).
+	// This simulates a logrotate/path error without touching logger internals.
+	if err := lg.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := os.Remove(logPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if err := os.Mkdir(logPath, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := lg.Reopen(); err == nil {
+		t.Fatal("expected reopen error")
+	}
+	// Runtime must still be active and serving after reopen failure.
+	if mgr.Active() == nil {
+		t.Fatal("runtime dropped after reopen failure")
+	}
+	if code := doReq(); code != 200 {
+		t.Fatalf("post-reopen-failure status=%d", code)
+	}
+
+	// Reload failure must also keep runtime active.
+	if err := os.WriteFile(cfgPath, []byte("server:\n  http_listen: \"bad\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(); err == nil {
+		t.Fatal("expected reload error")
+	}
+	if mgr.Active() == nil {
+		t.Fatal("runtime dropped after reload failure")
+	}
+	if code := doReq(); code != 200 {
+		t.Fatalf("post-reload-failure status=%d", code)
+	}
+}
+
 func writeSelfSigned(t *testing.T, dir string) (certPath, keyPath string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
