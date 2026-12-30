@@ -13,6 +13,8 @@ An inline reverse-proxy web application firewall (micro-WAF) in Go — a single 
 | **3** | `httputil.ReverseProxy` middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | done |
 | **4** | TLS/ACME wiring, graceful shutdown, health/metrics, packaging (Dockerfile/systemd), release prep | done |
 
+Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
+
 ## Quickstart
 
 ```sh
