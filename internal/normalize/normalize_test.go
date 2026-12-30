@@ -165,3 +165,58 @@ func TestExtractJSONValuesInvalid(t *testing.T) {
 		t.Fatalf("expected parse error")
 	}
 }
+
+func TestDecodeQueryIterative_PlusAsSpace(t *testing.T) {
+	got, flags, _ := DecodeQueryIterative("q=UNION+SELECT+password", 3)
+	if got != "q=UNION SELECT password" {
+		t.Fatalf("got %q", got)
+	}
+	if flags.InvalidEncoding || flags.ControlChars {
+		t.Fatalf("unexpected flags: %+v", flags)
+	}
+}
+
+func TestDecodeQueryIterative_MalformedPercentIsolated(t *testing.T) {
+	got, flags, _ := DecodeQueryIterative("good=1%20two&bad=%zz&evil=UNION+SELECT+1", 3)
+	// valid escapes decode, malformed one is preserved literally, rest still decoded
+	if !strings.Contains(got, "good=1 two") {
+		t.Fatalf("valid decode aborted: %q", got)
+	}
+	if !strings.Contains(got, "%zz") {
+		t.Fatalf("malformed escape not preserved: %q", got)
+	}
+	if !flags.InvalidEncoding {
+		t.Fatalf("expected invalid_encoding flag: %+v", flags)
+	}
+}
+
+func TestDecodeIterative_PathPlusNotSpace(t *testing.T) {
+	got, _, _ := DecodeIterative("/c++/docs", 3)
+	if got != "/c++/docs" {
+		t.Fatalf("path '+' must not decode to space: %q", got)
+	}
+}
+
+func TestNormalizePath_DecodedViewPreservesTraversal(t *testing.T) {
+	res := NormalizePath("/safe/%2e%2e/%2e%2e/etc/passwd", DefaultLimits())
+	if res.Normalized != "/etc/passwd" {
+		t.Fatalf("normalized=%q", res.Normalized)
+	}
+	if res.Decoded != "/safe/../../etc/passwd" {
+		t.Fatalf("decoded=%q want /safe/../../etc/passwd", res.Decoded)
+	}
+	if !res.Flags.InvalidEncoding && !res.Flags.ControlChars {
+		// no flags expected here, just structure check
+		_ = res
+	}
+}
+
+func TestNormalizePath_MalformedPercentDoesNotAbortDecode(t *testing.T) {
+	res := NormalizePath("/a%zz/%2e%2e/etc/passwd", DefaultLimits())
+	if !res.Flags.InvalidEncoding {
+		t.Fatalf("expected invalid_encoding flag: %+v", res.Flags)
+	}
+	if !strings.Contains(res.Decoded, "%zz") {
+		t.Fatalf("decoded=%q; malformed escape should be preserved", res.Decoded)
+	}
+}

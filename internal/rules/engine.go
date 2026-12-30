@@ -82,8 +82,9 @@ func (e *Engine) Normalize(req Request) Normalized {
 
 	n.Path = normalize.NormalizePath(req.Path, e.limits)
 
-	// Query: iterative decode for matching view; keep original raw query for audit.
-	qDec, qFlags, _ := normalize.DecodeIterative(req.RawQuery, e.limits.MaxDecodeRounds)
+	// Query: iterative decode for matching view (+ treated as space, malformed
+	// escapes tolerated) so one bad %xx cannot hide the rest of the query.
+	qDec, qFlags, _ := normalize.DecodeQueryIterative(req.RawQuery, e.limits.MaxDecodeRounds)
 	n.Query = qDec
 	n.QueryFlags = qFlags
 
@@ -179,22 +180,28 @@ func (e *Engine) evalRule(policy string, r *Rule, req Request, norm Normalized) 
 func ruleExcepted(r *Rule, req Request, norm Normalized) bool {
 	ex := r.Exceptions
 	// Legacy pattern exceptions: match against the rule's primary target value.
+	// For safety, only apply to URI/header/method/host/client_ip targets; query/body
+	// pattern exceptions are too broad (a benign param/token can exempt the whole request).
 	if len(ex.compiledPatterns) > 0 {
 		preds, _ := r.Predicates()
-		// Use first predicate's target as the legacy exception surface.
 		target := TargetURINormalized
 		header := ""
 		if len(preds) > 0 {
 			target = preds[0].Target
 			header = preds[0].Header
 		}
-		values := targetValues(target, header, norm)
-		for _, re := range ex.compiledPatterns {
-			for _, v := range values {
-				if re.MatchString(v) {
-					return true
+		switch target {
+		case TargetURINormalized, TargetURIRaw, TargetURIDecoded, TargetHeader, TargetMethod, TargetHost, TargetClientIP:
+			values := targetValues(target, header, norm)
+			for _, re := range ex.compiledPatterns {
+				for _, v := range values {
+					if re.MatchString(v) {
+						return true
+					}
 				}
 			}
+		default:
+			// ignore legacy broad patterns for query/body/json targets
 		}
 	}
 
@@ -347,6 +354,21 @@ func targetValues(target Target, header string, norm Normalized) []string {
 	switch target {
 	case TargetURINormalized:
 		return []string{norm.Path.Normalized}
+	case TargetURIRaw:
+		if norm.Path.Original == "" {
+			return []string{"/"}
+		}
+		return []string{norm.Path.Original}
+	case TargetURIDecoded:
+		if norm.Path.Decoded == "" {
+			return []string{norm.Path.Normalized}
+		}
+		// Return decoded (pre-collapse) and normalized to preserve traversal signals
+		// while still allowing canonical matching.
+		if norm.Path.Decoded == norm.Path.Normalized {
+			return []string{norm.Path.Decoded}
+		}
+		return []string{norm.Path.Decoded, norm.Path.Normalized}
 	case TargetQuery:
 		if norm.Query == "" {
 			return nil

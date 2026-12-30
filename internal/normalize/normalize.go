@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -141,7 +140,8 @@ func (f Flags) Labels() []string {
 // PathResult is the normalized view of a request path.
 type PathResult struct {
 	Original   string
-	Normalized string
+	Decoded    string // percent-decoded (pre-collapse) path view
+	Normalized string // canonical collapsed path
 	Flags      Flags
 	Rounds     int
 }
@@ -163,7 +163,21 @@ type JSONResult struct {
 // It decodes percent-encoding only (not '+'). It stops when a round
 // produces no change. Flags record over-encoding, loops, invalid encoding,
 // NUL/control chars, and invalid UTF-8.
+// Malformed percent escapes are left in place (flagged) while valid
+// sequences in the same string continue to decode.
 func DecodeIterative(s string, maxRounds int) (string, Flags, int) {
+	return decodeIterative(s, maxRounds, false)
+}
+
+// DecodeQueryIterative percent-decodes a query string repeatedly up to
+// maxRounds. It treats '+' as space (application/x-www-form-urlencoded)
+// and tolerates malformed percent escapes by leaving them in place while
+// still decoding valid sequences.
+func DecodeQueryIterative(s string, maxRounds int) (string, Flags, int) {
+	return decodeIterative(s, maxRounds, true)
+}
+
+func decodeIterative(s string, maxRounds int, plusAsSpace bool) (string, Flags, int) {
 	if maxRounds <= 0 {
 		maxRounds = DefaultMaxDecodeRounds
 	}
@@ -174,16 +188,13 @@ func DecodeIterative(s string, maxRounds int) (string, Flags, int) {
 	cur := s
 	seen := map[string]int{cur: 0}
 	for round := 1; round <= maxRounds; round++ {
-		dec, err := url.PathUnescape(cur)
-		if err != nil {
-			// Try a tolerant single-byte decode for malformed % sequences
-			// (e.g. %zz, truncated %2). PathUnescape errors on these;
-			// keep the original and flag it.
+		dec, changed, invalid := decodeOnceTolerant(cur, plusAsSpace)
+		if invalid {
 			flags.InvalidEncoding = true
-			return cur, flags, round - 1
 		}
-		if dec == cur {
-			return cur, flags, round - 1
+		if !changed {
+			// even if invalid escapes exist, no further progress possible
+			return dec, flags, round - 1
 		}
 		// Track anomalies seen in decoded form.
 		if !utf8.ValidString(dec) {
@@ -196,8 +207,7 @@ func DecodeIterative(s string, maxRounds int) (string, Flags, int) {
 		if n {
 			flags.NullByte = true
 		}
-		if prev, ok := seen[dec]; ok {
-			_ = prev
+		if _, ok := seen[dec]; ok {
 			flags.DecodeLoop = true
 			return dec, flags, round
 		}
@@ -210,6 +220,54 @@ func DecodeIterative(s string, maxRounds int) (string, Flags, int) {
 		flags.OverEncoded = true
 	}
 	return cur, flags, maxRounds
+}
+
+// decodeOnceTolerant decodes one pass of percent-encoding. Malformed
+// escapes are copied through unchanged (and reported) so the rest of the
+// string can still be inspected.
+func decodeOnceTolerant(s string, plusAsSpace bool) (out string, changed, invalid bool) {
+	if strings.IndexByte(s, '%') < 0 && (!plusAsSpace || !strings.ContainsRune(s, '+')) {
+		return s, false, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if plusAsSpace && c == '+' {
+			b.WriteByte(' ')
+			changed = true
+			continue
+		}
+		if c != '%' {
+			b.WriteByte(c)
+			continue
+		}
+		if i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			hi := unhex(s[i+1])
+			lo := unhex(s[i+2])
+			b.WriteByte(hi<<4 | lo)
+			changed = true
+			i += 2
+			continue
+		}
+		// Malformed escape: keep literal bytes.
+		b.WriteByte(c)
+		invalid = true
+	}
+	return b.String(), changed, invalid
+}
+
+func unhex(b byte) byte {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0'
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10
+	default:
+		return 0
+	}
 }
 
 func looksEncoded(s string) bool {
@@ -255,6 +313,7 @@ func NormalizePath(raw string, limits Limits) PathResult {
 	limits = limits.withDefaults()
 	res := PathResult{Original: raw}
 	if raw == "" {
+		res.Decoded = "/"
 		res.Normalized = "/"
 		return res
 	}
@@ -287,6 +346,10 @@ func NormalizePath(raw string, limits Limits) PathResult {
 	// caller should pass path-only, but be defensive.
 	if i := strings.IndexAny(decoded, "?#"); i >= 0 {
 		decoded = decoded[:i]
+	}
+	res.Decoded = decoded
+	if res.Decoded == "" {
+		res.Decoded = "/"
 	}
 
 	// Collapse slashes and resolve dot-segments.

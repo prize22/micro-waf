@@ -63,6 +63,8 @@ type Target string
 
 const (
 	TargetURINormalized  Target = "uri_normalized"
+	TargetURIRaw         Target = "uri_raw"
+	TargetURIDecoded     Target = "uri_decoded"
 	TargetQuery          Target = "query"
 	TargetBodyText       Target = "body_text"
 	TargetBodyJSONValues Target = "body_json_values"
@@ -75,6 +77,8 @@ const (
 var (
 	validTargets = map[Target]bool{
 		TargetURINormalized:  true,
+		TargetURIRaw:         true,
+		TargetURIDecoded:     true,
 		TargetQuery:          true,
 		TargetBodyText:       true,
 		TargetBodyJSONValues: true,
