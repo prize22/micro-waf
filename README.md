@@ -16,7 +16,7 @@ It is built for real-world deployment shapes: a `.com` behind Cloudflare/Nginx/A
 | **3** | Reverse-proxy middleware, `trusted_proxies` IP extraction, token-bucket rate limiting, atomic hot-reload, redacting JSON logs | done |
 | **4** | TLS/ACME wiring, graceful shutdown, health/metrics, packaging (Dockerfile/systemd), release prep | done |
 
-Release notes: [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md)
+Release notes: [`docs/releases/v0.1.2.md`](docs/releases/v0.1.2.md) | previous: [`v0.1.0`](docs/releases/v0.1.0.md)
 
 ## Shipped default policy (what `policies/default.yaml` actually covers)
 
